@@ -91,7 +91,8 @@ def verify_fastcopy(log_path, manifest, exit_code):
         r'^VerifyFiles\s*=\s*(\d{1,3}(?:,\d{3})+|\d+)\s*$', text, re.M)]
     expected = {}
     for item in manifest:
-        require(Path(item['path']).is_absolute(), 'Manifest paths must be absolute')
+        manifest_path = Path(item['path'])
+        require(manifest_path.is_absolute(), 'Manifest paths must be absolute')
         require(not is_lrf_proxy(item['path']), 'LRF proxies are excluded from new transfers')
         k = key(item['path'])
         require(k not in expected, 'Duplicate manifest destination')
@@ -102,12 +103,21 @@ def verify_fastcopy(log_path, manifest, exit_code):
     pattern = r'^\+ (.+?)\s+<\d{8}-\d{6}\s+([\d,]+) sha256=([a-fA-F0-9]{64})>\s*$'
     for match in re.finditer(pattern, text, re.M):
         path, size, sha = match.groups()
+        logged_path = Path(path)
+        require(logged_path.is_absolute() and logged_path.is_file(), 'FastCopy log path must be an existing absolute file')
+        resolved = logged_path.resolve()
+        require(not is_lrf_proxy(logged_path) and not is_lrf_proxy(resolved),
+                'LRF proxies are excluded from new transfers')
         k = key(path)
         require(k not in entries, 'Duplicate verification record')
-        entries[k] = {'path': str(Path(path).resolve()), 'size': int(size.replace(',', '')),
+        entries[k] = {'path': str(resolved), 'size': int(size.replace(',', '')),
                       'sha256': sha.upper()}
     require(entries.keys() == expected.keys(), 'Missing/extra SHA-256 records (skips are not verification)')
     for k, entry in entries.items():
+        manifest_path = Path(expected[k]['path'])
+        require(manifest_path.is_file() and not manifest_path.is_symlink(),
+                'Manifest destinations must be regular non-symlink files')
+        require(not is_lrf_proxy(manifest_path.resolve()), 'LRF proxies are excluded from new transfers')
         require(entry['size'] == expected[k]['size'], 'Log size differs from manifest')
         stat = Path(entry['path']).stat()
         require(stat.st_size == entry['size'], 'Verified file has changed size')
@@ -168,11 +178,7 @@ def verify_sha256_manifests(source_log, target_log, manifest):
         expected_targets[target_key] = item
     require(expected_sources and sources.keys() == expected_sources.keys() and targets.keys() == expected_targets.keys(),
             'SHA-256 manifests do not match the complete copy mapping')
-    for source in sources.values():
-        for target in targets.values():
-            require(not Path(source['path']).samefile(target['path']),
-                    'Source and target sets must not share a file')
-    files = []
+    source_identities, target_identities, files = set(), set(), []
     for source_key, item in expected_sources.items():
         target_key = key(item['path'])
         source, target = sources[source_key], targets[target_key]
@@ -186,8 +192,11 @@ def verify_sha256_manifests(source_log, target_log, manifest):
         require(source['sha256'] == target['sha256'], 'Source and target SHA-256 differ')
         require(source_identity['size'] == item['size'] == target_identity['size'],
                 'Source or target size differs from manifest')
+        source_identities.add((source_identity['device'], source_identity['inode']))
+        target_identities.add((target_identity['device'], target_identity['inode']))
         files.append({'path': target['path'], 'size': target_identity['size'], 'sha256': target['sha256'],
                       'mtime_ns': target_identity['mtime_ns']})
+    require(source_identities.isdisjoint(target_identities), 'Source and target sets must not share a file')
     return {'version': 1, 'kind': 'sha256-manifest',
             'source_log_sha256': digest(source_text.encode()), 'target_log_sha256': digest(target_text.encode()),
             'files': files}

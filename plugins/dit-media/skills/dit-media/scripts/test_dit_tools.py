@@ -3,6 +3,7 @@ import csv
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -160,6 +161,25 @@ class BookkeepingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'LRF proxies'):
             d.verify_sha256_manifests(source_log, target_log,
                                       [{'source': str(source), 'path': str(target), 'size': 5}])
+
+    def test_fastcopy_rejects_symlink_mapping_and_resolved_lrf_log_path(self):
+        proxy = self.root / 'Copied.LrF'; proxy.write_bytes(b'proxy')
+        alias = self.root / 'stage.MP4'
+        try:
+            alias.symlink_to(proxy)
+        except OSError as exc:
+            if os.name == 'nt' and exc.winerror == 1314:
+                self.skipTest('Windows test account cannot create symlinks')
+            raise
+        log = self.root / 'transfer.log'
+        log.write_text(self.log().replace(str(self.media), str(proxy)).replace(' 7 ', ' 5 '), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'LRF proxies'):
+            d.verify_fastcopy(log, [{'path': str(alias), 'size': 5}], 0)
+        regular = self.root / 'regular.MP4'; regular.write_bytes(b'proxy')
+        alias.unlink(); alias.symlink_to(regular)
+        log.write_text(self.log().replace(str(self.media), str(alias)).replace(' 7 ', ' 5 '), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'non-symlink'):
+            d.verify_fastcopy(log, [{'path': str(alias), 'size': 5}], 0)
 
     def test_fastcopy_grouped_verify_count(self):
         log = self.root / 'grouped.log'
