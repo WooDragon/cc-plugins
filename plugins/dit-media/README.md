@@ -4,7 +4,7 @@
 
 ## 安装
 
-此插件版本为 `0.1.0`，技能位于 [`skills/dit-media/`](./skills/dit-media/)。
+此插件版本为 `0.1.1`，技能位于 [`skills/dit-media/`](./skills/dit-media/)。
 
 Claude Code：
 

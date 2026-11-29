@@ -95,6 +95,41 @@ class MockASR:
 class Concurrency(unittest.TestCase):
     def setUp(self): MockASR.active = MockASR.peak = MockASR.calls = 0
 
+    def test_no_asr_requires_ffprobe_confirmed_silent_sources_and_never_constructs_client(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {'LOCALAPPDATA': str(Path(td) / 'host-profile')}):
+            root = Path(td); manifest, state, args = fixture(root, count=1, slots=1, audio=False)
+            manifest['config']['asr_disabled'] = True; manifest['config']['asr_service'] = None
+            store.dump(state / 'manifest.json', manifest); args.protocol = None
+            with patch.object(cli.asr, 'ASRClient', side_effect=AssertionError('no-audio run contacted ASR')), \
+                 patch.object(media, 'extract_block', extract):
+                cli.continue_day(args)
+            self.assertEqual(store.read(state / 'manifest.json')['transcription']['s']['status'], 'no_audio')
+            manifest = store.read(state / 'manifest.json'); manifest['sources'][0]['audio'] = True; store.dump(state / 'manifest.json', manifest)
+            with self.assertRaisesRegex(ValueError, 'ffprobe-confirmed'):
+                cli.continue_day(args)
+
+    def test_no_asr_init_rejects_unreadable_or_audible_sources_before_a_valid_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); source = root / 'source'; source.mkdir(); (source / 'a.mp4').write_bytes(b'x')
+            args = argparse.Namespace(source=str(source), state=str(root / 'state'), temp=str(root / 'temp'), run_id='silent',
+                                      date='2030-01-02', ffmpeg='mock', ffprobe='mock', service=None, no_asr=True,
+                                      vision_concurrency=1, asr_model='mock', preview_lut_map=None, host='codex')
+            with patch.object(media, 'probe', return_value={'id':'a','relative_path':'a.mp4','status':'ready','audio':True,'duration':1,'role':'camera'}):
+                with self.assertRaisesRegex(RuntimeError, 'without audio'):
+                    cli.init(args)
+
+    def test_no_asr_render_never_constructs_asr_client(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); state = root / 'state'; state.mkdir()
+            manifest = {'state_dir':str(state),'sources':[{'id':'s','relative_path':'silent.mp4','status':'ready','audio':False,'role':'camera'}],
+                        'transcription':{},'packages':[],'config':{'asr_disabled':True,'asr_service':None,'asr_model':'mock'}}
+            store.dump(state / 'manifest.json', manifest)
+            args = argparse.Namespace(state=str(state), daily=None)
+            with patch.object(cli.asr, 'ASRClient', side_effect=AssertionError('silent render contacted ASR')), \
+                 patch.object(cli.report, 'render', return_value={'status':'partial'}):
+                cli.render(args)
+            self.assertEqual(store.read(state / 'manifest.json')['asr_service_state']['status'], 'not_applicable_no_audio')
+
     def test_fixed_configuration_requires_matching_hardware_and_preserves_legacy_mode(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {'LOCALAPPDATA': str(Path(td) / 'host-profile')}):
             root = Path(td); m, state, _ = fixture(root)

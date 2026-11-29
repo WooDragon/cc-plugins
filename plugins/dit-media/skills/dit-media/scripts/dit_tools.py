@@ -74,6 +74,11 @@ def verify_snapshot(path):
     return {'unchanged_files': len(previous['files'])}
 
 
+def is_lrf_proxy(path):
+    """Return true for an LRF proxy extension without changing historical index data."""
+    return Path(path).suffix.casefold() == '.lrf'
+
+
 def verify_fastcopy(log_path, manifest, exit_code):
     require(exit_code == 0, 'FastCopy exit code is not zero')
     text = Path(log_path).read_text(encoding='utf-8-sig')
@@ -87,6 +92,7 @@ def verify_fastcopy(log_path, manifest, exit_code):
     expected = {}
     for item in manifest:
         require(Path(item['path']).is_absolute(), 'Manifest paths must be absolute')
+        require(not is_lrf_proxy(item['path']), 'LRF proxies are excluded from new transfers')
         k = key(item['path'])
         require(k not in expected, 'Duplicate manifest destination')
         require(type(item['size']) is int and item['size'] >= 0, 'Invalid manifest size')
@@ -108,6 +114,57 @@ def verify_fastcopy(log_path, manifest, exit_code):
         entry['mtime_ns'] = stat.st_mtime_ns
     return {'version': 1, 'kind': 'fastcopy-sha256', 'log_sha256': digest(text.encode()),
             'files': list(entries.values())}
+
+
+def sha256_log_entries(path):
+    """Read a complete POSIX shasum/sha256sum text manifest without hashing media here."""
+    text = Path(path).read_text(encoding='utf-8-sig')
+    require(text.endswith('\n'), 'SHA-256 manifest must be complete and newline terminated')
+    entries = {}
+    for line in text.splitlines():
+        match = re.fullmatch(r'([a-fA-F0-9]{64}) [ *](.+)', line)
+        require(match, 'Unsupported SHA-256 manifest line')
+        sha, value = match.groups()
+        item = Path(value)
+        require(item.is_absolute() and item.is_file(), 'SHA-256 manifest path must be an existing absolute file')
+        item_key = key(item)
+        require(item_key not in entries, 'Duplicate SHA-256 manifest path')
+        entries[item_key] = {'path': str(item.resolve()), 'sha256': sha.upper()}
+    require(entries, 'Empty SHA-256 manifest')
+    return text, entries
+
+
+def verify_sha256_manifests(source_log, target_log, manifest):
+    """Bind external source/target SHA-256 manifests to one explicit copy mapping."""
+    source_text, sources = sha256_log_entries(source_log)
+    target_text, targets = sha256_log_entries(target_log)
+    expected_sources, expected_targets = {}, {}
+    for item in manifest:
+        source, target = item.get('source'), item.get('path')
+        require(isinstance(source, str) and isinstance(target, str), 'Manifest needs source and path')
+        require(Path(source).is_absolute() and Path(target).is_absolute(), 'Manifest paths must be absolute')
+        require(not is_lrf_proxy(source) and not is_lrf_proxy(target),
+                'LRF proxies are excluded from new transfers')
+        require(type(item.get('size')) is int and item['size'] >= 0, 'Invalid manifest size')
+        source_key, target_key = key(source), key(target)
+        require(source_key not in expected_sources and target_key not in expected_targets,
+                'Duplicate manifest source or destination')
+        expected_sources[source_key] = item
+        expected_targets[target_key] = item
+    require(expected_sources and sources.keys() == expected_sources.keys() and targets.keys() == expected_targets.keys(),
+            'SHA-256 manifests do not match the complete copy mapping')
+    files = []
+    for source_key, item in expected_sources.items():
+        target_key = key(item['path'])
+        source, target = sources[source_key], targets[target_key]
+        require(source['sha256'] == target['sha256'], 'Source and target SHA-256 differ')
+        stat = Path(target['path']).stat()
+        require(stat.st_size == item['size'], 'Target size differs from manifest')
+        files.append({'path': target['path'], 'size': stat.st_size, 'sha256': target['sha256'],
+                      'mtime_ns': stat.st_mtime_ns})
+    return {'version': 1, 'kind': 'sha256-manifest',
+            'source_log_sha256': digest(source_text.encode()), 'target_log_sha256': digest(target_text.encode()),
+            'files': files}
 
 
 def read_csv(raw):
@@ -163,7 +220,7 @@ def check_evidence(root, operation, before, after):
     proof = operation.get('evidence')
     require(proof, 'New/changed SHA256 or verification claim requires a verified receipt')
     receipt = read_json(proof['receipt'])
-    require(receipt.get('kind') == 'fastcopy-sha256', 'Unsupported evidence type')
+    require(receipt.get('kind') in ('fastcopy-sha256', 'sha256-manifest'), 'Unsupported evidence type')
     candidates = [f for f in receipt['files'] if key(f['path']) == key(proof['path'])]
     require(len(candidates) == 1, 'Receipt path missing or duplicated')
     entry = candidates[0]
@@ -268,7 +325,9 @@ def scoped(root, value):
     require(not p.is_symlink(), 'Symlink media is not supported')
     resolved = p.resolve()
     require(resolved.is_relative_to(root) and resolved != root, 'Relocation escapes library root')
-    relative(root, p.relative_to(root).as_posix())
+    # macOS exposes /var through the /private/var alias; compare canonical paths
+    # so a same-volume relocation does not fail merely because one input used it.
+    relative(root, resolved.relative_to(root).as_posix())
     return resolved
 
 
@@ -277,7 +336,7 @@ def relocation_plan(root, mapping, receipt=None):
     proof = {}
     if receipt:
         data = read_json(receipt)
-        require(data.get('kind') == 'fastcopy-sha256', 'Unsupported receipt')
+        require(data.get('kind') in ('fastcopy-sha256', 'sha256-manifest'), 'Unsupported receipt')
         proof = {key(f['path']): f for f in data['files']}
         require(len(proof) == len(data['files']), 'Duplicate receipt path')
     entries, sources, targets = [], set(), set()
@@ -360,6 +419,8 @@ def main():
     p = sub.add_parser('verify-fastcopy')
     for arg in ('log', 'manifest', 'out'): p.add_argument('--' + arg, required=True)
     p.add_argument('--exit-code', required=True, type=int)
+    p = sub.add_parser('verify-sha256-manifests')
+    for arg in ('source-log', 'target-log', 'manifest', 'out'): p.add_argument('--' + arg, required=True)
     p = sub.add_parser('index-plan')
     for arg in ('root', 'index', 'changes', 'out'): p.add_argument('--' + arg, required=True)
     p.add_argument('--separator', help='Only supply the separator already used by this library')
@@ -376,6 +437,9 @@ def main():
         elif args.command == 'check-source': result = verify_snapshot(args.snapshot)
         elif args.command == 'verify-fastcopy':
             data = verify_fastcopy(args.log, read_json(args.manifest), args.exit_code)
+            save_json(args.out, data); result = {'verified_files': len(data['files'])}
+        elif args.command == 'verify-sha256-manifests':
+            data = verify_sha256_manifests(args.source_log, args.target_log, read_json(args.manifest))
             save_json(args.out, data); result = {'verified_files': len(data['files'])}
         elif args.command == 'index-plan':
             data = make_plan(args.root, args.index, read_json(args.changes), args.separator)

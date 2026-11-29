@@ -29,6 +29,14 @@ python dit_tools.py verify-fastcopy --log <逐文件日志> --manifest <期望�
 
 当前支持 FastCopy 4.2.1 英文 UTF-8 日志，核对成功结尾、错误数、VerifyFiles、每个预期文件的 SHA-256 和大小，以及目标实际大小。漏项、跳过、重复记录、其他哈希算法或不支持的格式均停止。回执复用工具已经完成的校验，不重新读取全部媒体。日志版本改变时先用真实小样扩展解析器；rsync 或其他标准哈希工具的证据应添加相应适配器，不伪装成 FastCopy 日志。
 
+macOS/Linux 使用 rsync 时，保留一次固定源文件清单的 `shasum -a 256`（Linux 为 `sha256sum`）输出和一次固定临时目标清单的输出。以文件级映射调用下列入口；工具不自行哈希媒体，而是验证两份完整清单、每个映射的源/目标哈希、目标大小及实际路径：
+
+```text
+python dit_tools.py verify-sha256-manifests --source-log <source.sha256> --target-log <target.sha256> --manifest <source-target-manifest.json> --out <receipt.json>
+```
+
+映射是 `[{"source":"<源绝对路径>","path":"<临时目标绝对路径>","size":12345}]`。结果 `sha256-manifest` 回执可作为同卷归位与索引发布证据；rsync 成功、同名或同长度均不单独构成哈希校验。
+
 ## 3. 同卷改名和归位
 
 每个素材库分别准备映射；视频、字幕、原片逐文件列出，原片目录名取成片去掉扩展名后的名称：

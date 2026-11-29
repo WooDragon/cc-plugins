@@ -4,7 +4,7 @@ Windows 优先 FastCopy，Linux/macOS 优先 rsync；缺失时按主文的平台
 
 ## 执行顺序
 
-1. 固定源→目标映射，按目标文件系统准备唯一临时目录，以原名批量复制；同名源文件须分组隔离。已有且验证一致的文件不重拷。
+1. 固定源→目标映射，按目标文件系统准备唯一临时目录，以原名批量复制；同名源文件须分组隔离。先从盘点和源清单排除大小写任意组合的 `.lrf` 代理；它们既不进入本次映射，也不计入复制、校验或索引结果。已有且验证一致的文件不重拷。
 2. 使用工具的原生并行 I/O 和校验，依据包含校验阶段的总耗时调整并发，不默认多开进程更快。
 3. 本次拷卡的全部复制与校验通过后，再按映射统一同卷改名、同步侧车并发布索引。保留哈希和必要结论，清理本任务临时产物。
 
@@ -17,13 +17,13 @@ Windows 优先 FastCopy，Linux/macOS 优先 rsync；缺失时按主文的平台
 - 调用示例；路径参数分别传入并正确引用，具体选项以已安装版本帮助为准：
 
 ```text
-fcp.exe /cmd=noexist_only /verify /disk_mode=diff /speed=full /bufsize=256 /no_ui /balloon=FALSE /postproc=FALSE /log /logfile=<汇总日志> /filelog=<逐文件日志> /srcfile=<UTF-8源文件清单> /to=<同卷临时目录>
+fcp.exe /cmd=noexist_only /verify /disk_mode=diff /speed=full /bufsize=256 /no_ui /balloon=FALSE /postproc=FALSE /log /logfile=<汇总日志> /filelog=<逐文件日志> /srcfile=<UTF-8源文件清单> /exclude="*.[lL][rR][fF]" /to=<同卷临时目录>
 ```
 
 `diff` 磁盘模式适用于源卡与 NAS 等不同设备；同物理盘按实际情况选择。采用工具的重叠 I/O 和复制／校验流水线，不以多个自写复制进程替代。检查退出码 0、错误数 0及清单内每个文件的校验成功记录和所需哈希，不把跳过的文件算作本次已验证。
 
 ## Linux/macOS：rsync
 
-优先使用 rsync，先检查已安装版本及支持的选项。rsync 的传输校验、`--checksum` 对已有文件的比较、目标落盘读回校验是不同环节，默认校验不等于 SHA-256。库另有算法或读回要求时，交给支持该要求的工具，不能凭默认成功状态宣称满足。
+优先使用 rsync，先检查已安装版本及支持的选项。rsync 的传输校验、`--checksum` 对已有文件的比较、目标落盘读回校验是不同环节，默认校验不等于 SHA-256。库另有算法或读回要求时，交给支持该要求的工具，不能凭默认成功状态宣称满足。映射之外，调用时也传入 `--exclude='*.[lL][rR][fF]'`，确保大小写不敏感地排除 LRF 代理；不能仅写 `*.lrf`，因为 rsync 的通配符匹配区分大小写。
 
 参考：[FastCopy 帮助](https://fastcopy.jp/help/fastcopy_eng.htm)、[rsync 手册](https://download.samba.org/pub/rsync/rsync.1.html)。

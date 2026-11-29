@@ -1,5 +1,6 @@
 import copy
 import csv
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -142,6 +143,24 @@ class BookkeepingTests(unittest.TestCase):
         log.write_text(self.log(), encoding='utf-8')
         with self.assertRaises(ValueError): d.verify_fastcopy(log, manifest, 1)
 
+    def test_new_transfer_receipts_reject_case_insensitive_lrf_proxies(self):
+        log = self.root / 'transfer.log'
+        for name in ('proxy.lrf', 'proxy.LRF', 'proxy.LrF'):
+            proxy = self.root / name; proxy.write_bytes(b'proxy')
+            log.write_text(self.log().replace(str(self.media), str(proxy)).replace(' 7 ', ' 5 '), encoding='utf-8')
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'LRF proxies'):
+                d.verify_fastcopy(log, [{'path': str(proxy), 'size': 5}], 0)
+
+        source = self.root / 'source.LRF'; source.write_bytes(b'proxy')
+        target = self.root / 'target.LRF'; target.write_bytes(b'proxy')
+        sha = hashlib.sha256(b'proxy').hexdigest()
+        source_log, target_log = self.root / 'source.sha256', self.root / 'target.sha256'
+        source_log.write_text(f'{sha}  {source}\n', encoding='utf-8')
+        target_log.write_text(f'{sha}  {target}\n', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'LRF proxies'):
+            d.verify_sha256_manifests(source_log, target_log,
+                                      [{'source': str(source), 'path': str(target), 'size': 5}])
+
     def test_fastcopy_grouped_verify_count(self):
         log = self.root / 'grouped.log'
         manifest = []
@@ -159,6 +178,53 @@ class BookkeepingTests(unittest.TestCase):
             log.write_text(text.replace('1,000', count), encoding='utf-8')
             with self.subTest(count=count), self.assertRaises(ValueError):
                 d.verify_fastcopy(log, manifest, 0)
+
+    def test_sha256_manifests_bind_source_and_target(self):
+        source = self.root / 'source.MP4'; source.write_bytes(b'example')
+        target = self.root / 'target.MP4'; target.write_bytes(b'example')
+        sha = 'A' * 64
+        source_log, target_log = self.root / 'source.sha256', self.root / 'target.sha256'
+        source_log.write_text(f'{sha}  {source}\n', encoding='utf-8')
+        target_log.write_text(f'{sha}  {target}\n', encoding='utf-8')
+        receipt = d.verify_sha256_manifests(source_log, target_log,
+                                            [{'source': str(source), 'path': str(target), 'size': 7}])
+        self.assertEqual(receipt['kind'], 'sha256-manifest')
+        self.assertEqual(receipt['files'][0]['path'], str(target.resolve()))
+        target_log.write_text(f'{"B" * 64}  {target}\n', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'differ'):
+            d.verify_sha256_manifests(source_log, target_log,
+                                      [{'source': str(source), 'path': str(target), 'size': 7}])
+
+    def test_sha256_manifests_reject_extra_source_or_target_record(self):
+        source = self.root / 'source.MP4'; source.write_bytes(b'example')
+        extra = self.root / 'extra.MP4'; extra.write_bytes(b'extra')
+        target = self.root / 'target.MP4'; target.write_bytes(b'example')
+        sha = hashlib.sha256(b'example').hexdigest()
+        extra_sha = hashlib.sha256(b'extra').hexdigest()
+        source_log, target_log = self.root / 'source.sha256', self.root / 'target.sha256'
+        source_log.write_text(f'{sha}  {source}\n{extra_sha}  {extra}\n', encoding='utf-8')
+        target_log.write_text(f'{sha}  {target}\n', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'copy mapping'):
+            d.verify_sha256_manifests(source_log, target_log,
+                                      [{'source': str(source), 'path': str(target), 'size': 7}])
+
+    def test_sha256_receipt_supports_relocation_and_index_evidence(self):
+        source = self.root / 'source.MP4'; source.write_bytes(b'example')
+        sha = hashlib.sha256(b'example').hexdigest().upper()
+        source_log, target_log, receipt_path = (self.root / 'source.sha256', self.root / 'target.sha256',
+                                                self.root / 'receipt.json')
+        source_log.write_text(f'{sha}  {source}\n', encoding='utf-8')
+        target_log.write_text(f'{sha}  {self.media}\n', encoding='utf-8')
+        receipt = d.verify_sha256_manifests(source_log, target_log,
+                                            [{'source': str(source), 'path': str(self.media), 'size': 7}])
+        d.save_json(receipt_path, receipt)
+        destination = self.root / 'archived.MP4'
+        move = d.relocation_plan(self.root, [{'source': str(self.media), 'destination': str(destination)}], receipt_path)
+        d.apply_relocation(move, self.root / 'move.json')
+        after = dict(self.row, 路径=destination.name, SHA256=sha, 校验='源与NAS的SHA256一致')
+        change = {'before': None, 'after': after,
+                  'evidence': {'receipt': str(receipt_path), 'path': str(self.media)}}
+        d.apply_plan(d.make_plan(self.root, self.index, [change]))
 
     def test_hash_claim_requires_evidence(self):
         after = dict(self.row, SHA256='A' * 64, 校验='源与目标SHA256一致')
