@@ -182,7 +182,7 @@ class BookkeepingTests(unittest.TestCase):
     def test_sha256_manifests_bind_source_and_target(self):
         source = self.root / 'source.MP4'; source.write_bytes(b'example')
         target = self.root / 'target.MP4'; target.write_bytes(b'example')
-        sha = 'A' * 64
+        sha = hashlib.sha256(b'example').hexdigest()
         source_log, target_log = self.root / 'source.sha256', self.root / 'target.sha256'
         source_log.write_text(f'{sha}  {source}\n', encoding='utf-8')
         target_log.write_text(f'{sha}  {target}\n', encoding='utf-8')
@@ -191,9 +191,50 @@ class BookkeepingTests(unittest.TestCase):
         self.assertEqual(receipt['kind'], 'sha256-manifest')
         self.assertEqual(receipt['files'][0]['path'], str(target.resolve()))
         target_log.write_text(f'{"B" * 64}  {target}\n', encoding='utf-8')
-        with self.assertRaisesRegex(ValueError, 'differ'):
+        with self.assertRaisesRegex(ValueError, 'Target SHA-256 manifest is stale'):
             d.verify_sha256_manifests(source_log, target_log,
                                       [{'source': str(source), 'path': str(target), 'size': 7}])
+
+    def test_sha256_manifests_reject_stale_logs_and_any_source_target_overlap(self):
+        source = self.root / 'source.MP4'; source.write_bytes(b'abcd')
+        target = self.root / 'target.MP4'; target.write_bytes(b'abcd')
+        sha = hashlib.sha256(b'abcd').hexdigest()
+        source_log, target_log = self.root / 'source.sha256', self.root / 'target.sha256'
+        source_log.write_text(f'{sha}  {source}\n', encoding='utf-8')
+        target_log.write_text(f'{sha}  {target}\n', encoding='utf-8')
+        target.write_bytes(b'wxyz')  # Same size, stale target log.
+        with self.assertRaisesRegex(ValueError, 'Target SHA-256 manifest is stale'):
+            d.verify_sha256_manifests(source_log, target_log,
+                                      [{'source': str(source), 'path': str(target), 'size': 4}])
+        target.write_bytes(b'abcd')
+        source.write_bytes(b'1234')  # Same size, stale source log.
+        with self.assertRaisesRegex(ValueError, 'Source SHA-256 manifest is stale'):
+            d.verify_sha256_manifests(source_log, target_log,
+                                      [{'source': str(source), 'path': str(target), 'size': 4}])
+        source.write_bytes(b'abcd')
+        source_log.write_text(f'{sha}  {source}\n', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'must not share'):
+            d.verify_sha256_manifests(source_log, source_log,
+                                      [{'source': str(source), 'path': str(source), 'size': 4}])
+        other_source = self.root / 'other-source.MP4'; other_source.write_bytes(b'abcd')
+        other_target = self.root / 'other-target.MP4'; other_target.write_bytes(b'abcd')
+        other_log = self.root / 'other-source.sha256'; other_log.write_text(f'{sha}  {other_source}\n{sha}  {source}\n', encoding='utf-8')
+        target_log.write_text(f'{sha}  {other_target}\n{sha}  {source}\n', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'must not share'):
+            d.verify_sha256_manifests(other_log, target_log,
+                                      [{'source': str(other_source), 'path': str(other_target), 'size': 4},
+                                       {'source': str(source), 'path': str(source), 'size': 4}])
+
+    def test_sha256_manifests_reject_lrf_symlink_alias(self):
+        proxy = self.root / 'Copied.LrF'; proxy.write_bytes(b'proxy')
+        alias = self.root / 'stage.MP4'; alias.symlink_to(proxy)
+        sha = hashlib.sha256(b'proxy').hexdigest()
+        source_log, target_log = self.root / 'source.sha256', self.root / 'target.sha256'
+        source_log.write_text(f'{sha}  {alias}\n', encoding='utf-8')
+        target_log.write_text(f'{sha}  {self.media}\n', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'must not be symlinks'):
+            d.verify_sha256_manifests(source_log, target_log,
+                                      [{'source': str(alias), 'path': str(self.media), 'size': 5}])
 
     def test_sha256_manifests_reject_extra_source_or_target_record(self):
         source = self.root / 'source.MP4'; source.write_bytes(b'example')
@@ -263,6 +304,13 @@ class BookkeepingTests(unittest.TestCase):
         self.assertTrue(self.media.exists())
         self.assertFalse(dest1.exists())
         self.assertEqual(dest2.read_bytes(), b'existing')
+
+    def test_relocation_rejects_parent_traversal_before_canonicalization(self):
+        nested = self.root / 'nested'; nested.mkdir()
+        media = self.root / 'real.MP4'; media.write_bytes(b'example')
+        traversal = str(nested / '..' / media.name)
+        with self.assertRaisesRegex(ValueError, 'parent traversal'):
+            d.scoped(self.root, traversal)
 
     def test_relocation_duplicate_rejected(self):
         item = {'source': str(self.media), 'destination': str(self.root / 'dest.MP4')}

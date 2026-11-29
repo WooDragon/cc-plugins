@@ -117,7 +117,7 @@ def verify_fastcopy(log_path, manifest, exit_code):
 
 
 def sha256_log_entries(path):
-    """Read a complete POSIX shasum/sha256sum text manifest without hashing media here."""
+    """Read a complete POSIX shasum/sha256sum text manifest."""
     text = Path(path).read_text(encoding='utf-8-sig')
     require(text.endswith('\n'), 'SHA-256 manifest must be complete and newline terminated')
     entries = {}
@@ -127,6 +127,7 @@ def sha256_log_entries(path):
         sha, value = match.groups()
         item = Path(value)
         require(item.is_absolute() and item.is_file(), 'SHA-256 manifest path must be an existing absolute file')
+        require(not item.is_symlink(), 'SHA-256 manifest paths must not be symlinks')
         item_key = key(item)
         require(item_key not in entries, 'Duplicate SHA-256 manifest path')
         entries[item_key] = {'path': str(item.resolve()), 'sha256': sha.upper()}
@@ -134,8 +135,22 @@ def sha256_log_entries(path):
     return text, entries
 
 
+def stable_sha256(path):
+    """Read a file once and reject it if its identity or metadata changes during that read."""
+    path = Path(path)
+    require(path.is_file() and not path.is_symlink(), 'SHA-256 manifest path must be a regular non-symlink file')
+    before = verification_identity(path)
+    hasher = hashlib.sha256()
+    with path.open('rb') as stream:
+        while block := stream.read(1024 * 1024):
+            hasher.update(block)
+    after = verification_identity(path)
+    require(before == after, 'File changed while its SHA-256 was being verified')
+    return hasher.hexdigest().upper(), after
+
+
 def verify_sha256_manifests(source_log, target_log, manifest):
-    """Bind external source/target SHA-256 manifests to one explicit copy mapping."""
+    """Bind complete SHA-256 manifests to a current, stable source-to-target copy mapping."""
     source_text, sources = sha256_log_entries(source_log)
     target_text, targets = sha256_log_entries(target_log)
     expected_sources, expected_targets = {}, {}
@@ -153,15 +168,26 @@ def verify_sha256_manifests(source_log, target_log, manifest):
         expected_targets[target_key] = item
     require(expected_sources and sources.keys() == expected_sources.keys() and targets.keys() == expected_targets.keys(),
             'SHA-256 manifests do not match the complete copy mapping')
+    for source in sources.values():
+        for target in targets.values():
+            require(not Path(source['path']).samefile(target['path']),
+                    'Source and target sets must not share a file')
     files = []
     for source_key, item in expected_sources.items():
         target_key = key(item['path'])
         source, target = sources[source_key], targets[target_key]
+        require(not is_lrf_proxy(source['path']) and not is_lrf_proxy(target['path']),
+                'LRF proxies are excluded from new transfers')
+        source_path, target_path = Path(source['path']), Path(target['path'])
+        source_actual, source_identity = stable_sha256(source_path)
+        target_actual, target_identity = stable_sha256(target_path)
+        require(source_actual == source['sha256'], 'Source SHA-256 manifest is stale or incorrect')
+        require(target_actual == target['sha256'], 'Target SHA-256 manifest is stale or incorrect')
         require(source['sha256'] == target['sha256'], 'Source and target SHA-256 differ')
-        stat = Path(target['path']).stat()
-        require(stat.st_size == item['size'], 'Target size differs from manifest')
-        files.append({'path': target['path'], 'size': stat.st_size, 'sha256': target['sha256'],
-                      'mtime_ns': stat.st_mtime_ns})
+        require(source_identity['size'] == item['size'] == target_identity['size'],
+                'Source or target size differs from manifest')
+        files.append({'path': target['path'], 'size': target_identity['size'], 'sha256': target['sha256'],
+                      'mtime_ns': target_identity['mtime_ns']})
     return {'version': 1, 'kind': 'sha256-manifest',
             'source_log_sha256': digest(source_text.encode()), 'target_log_sha256': digest(target_text.encode()),
             'files': files}
@@ -319,9 +345,16 @@ def file_identity(path):
             'device': stat.st_dev, 'inode': stat.st_ino}
 
 
+def verification_identity(path):
+    identity = file_identity(path)
+    identity['ctime_ns'] = path.stat().st_ctime_ns
+    return identity
+
+
 def scoped(root, value):
     p = Path(value)
     require(p.is_absolute(), 'Relocation paths must be absolute')
+    require('..' not in p.parts, 'Relocation path must not contain parent traversal')
     require(not p.is_symlink(), 'Symlink media is not supported')
     resolved = p.resolve()
     require(resolved.is_relative_to(root) and resolved != root, 'Relocation escapes library root')

@@ -36,7 +36,7 @@ def init(args):
         if source==root or source in root.parents or root==source.parent: raise ValueError('State/temp must be local and outside source tree')
         store.local_nonsync(root)
         root.mkdir(parents=True,exist_ok=True)
-    m={'run_id':run_id,'state_dir':str(state),'temp_dir':str(temp),'status':'running','temporary_artifacts':[],'frames':[],'packages':[],'transcription':{},'config':{'source_root':str(source),'date':args.date,'timezone':'Asia/Shanghai','ffmpeg':args.ffmpeg,'ffprobe':args.ffprobe,'asr_service':args.service,'asr_disabled':no_asr,'asr_model':asr.MODEL,'asr_concurrency':1,'vision_concurrency':args.vision_concurrency,'sample_interval':10,'schema_version':analysis.SCHEMA_VERSION,'prompt_version':analysis.PROMPT_VERSION},'sources':[],'versions':{'python':platform.python_version()}}
+    m={'run_id':run_id,'state_dir':str(state),'temp_dir':str(temp),'status':'running','temporary_artifacts':[],'frames':[],'packages':[],'transcription':{},'config':{'source_root':str(source),'date':args.date,'timezone':'Asia/Shanghai','ffmpeg':args.ffmpeg,'ffprobe':args.ffprobe,'asr_service':args.service,'asr_disabled':no_asr,'no_asr_probe_complete':False,'asr_model':asr.MODEL,'asr_concurrency':1,'vision_concurrency':args.vision_concurrency,'sample_interval':10,'schema_version':analysis.SCHEMA_VERSION,'prompt_version':analysis.PROMPT_VERSION},'sources':[],'versions':{'python':platform.python_version()}}
     host=getattr(args,'host','codex'); m['config']['host']=host; m['config']['model_roles']=dict(HOST_MODEL_ROLES[host])
     m['config'].update(supplement_mode='shot_v1',visual_package_mode='block_visual_v1',extraction_pipeline='select_first_v3',ready_package_limit=24,temp_limit_bytes=256*1024**3,min_free_bytes=5*1024**3)
     m['config']['asr_model']=getattr(args,'asr_model',asr.MODEL)
@@ -52,6 +52,7 @@ def init(args):
         if invalid:
             State(state).close(); m['status']='invalid_no_asr'; save(m)
             raise RuntimeError('--no-asr requires every source to be readable and ffprobe-confirmed without audio: '+', '.join(invalid))
+        m['config']['no_asr_probe_complete']=True
     if m['sources'] and not any(s['status']=='ready' for s in m['sources']):
         State(state).close(); save(m)
         raise RuntimeError(f'No readable sources: {json.dumps([{"source":s["relative_path"],"error":s.get("error")} for s in m["sources"]],ensure_ascii=False)}; state={state}; fix the cause and remove this state before re-init')
@@ -63,11 +64,11 @@ def selected_sources(m,args):
     if getattr(args,'source_id',None): sources=[s for s in sources if s['id'] in args.source_id or s['relative_path'] in args.source_id]
     return sources
 
-def no_asr_mode(m,args):
+def no_asr_mode(m,args=None):
     if not m['config'].get('asr_disabled'): return False
-    sources=selected_sources(m,args)
-    if not sources or any(source.get('audio') is not False for source in sources):
-        raise ValueError('--no-asr requires every selected readable source to be ffprobe-confirmed without audio')
+    sources=m.get('sources',[])
+    if not m['config'].get('no_asr_probe_complete') or not sources or any(source.get('status')!='ready' or source.get('audio') is not False for source in sources):
+        raise ValueError('--no-asr requires complete probing and every source to be readable and ffprobe-confirmed without audio')
     return True
 
 def run_protocol(m,args):
@@ -954,8 +955,7 @@ def final_review_package(args):
 def render(args):
     m=load(args)
     if m['config'].get('asr_disabled'):
-        invalid=[s['relative_path'] for s in m['sources'] if s['status']=='ready' and s.get('audio') is not False]
-        if invalid: raise ValueError('--no-asr render requires every readable source to remain ffprobe-confirmed without audio: '+', '.join(invalid))
+        no_asr_mode(m)
         m['asr_service_state']={'status':'not_applicable_no_audio'}
     else:
         client=asr.ASRClient(m['config']['asr_service'],model=m['config']['asr_model'])

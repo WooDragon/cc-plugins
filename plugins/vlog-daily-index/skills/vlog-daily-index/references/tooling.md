@@ -24,6 +24,8 @@
 | 可选每日目录命名 | `naming-plan --config FILE --library-root ROOT --index CSV`、`naming-review --plan FILE`、`naming-apply --plan FILE` | 先审证据，再选固定行程区域＋2–3主题，ROOT核验；默认dry-run，实际迁移须用户已授权，随后重渲染/受影响终审再发布，详见[命名约定](naming.md) |
 | 开发交付 | `tools/build_release.py`、`tools/verify_release.py`、unittest、官方quick_validate.py | 固定测试、打包、解压新路径核验，不临时写验收代码 |
 
+以上第3步和带 `--protocol` 的媒体入口适用于常规有声模式。仅在用户明确要求全静音且 `init --no-asr` 对每个来源完成 ffprobe 无音轨确认后，跳过第3步并以 `continue-day --state STATE [--gps GPS_JSON]` 运行；该模式不提供 `audio` 或 ASR JSON 入口，探测未完成、有声或不可读来源均不能恢复。
+
 `configure-source --source-id ID --capture-time ISO_WITH_OFFSET --normal-speed --role camera --reason EVIDENCE`仅在证据可靠时使用；未知可用`--unverified-clock`/`--unknown-speed`。它使下游关联失效但不重跑媒体。禁止手改manifest绕过门槛。
 
 `gps-build --fit-dir FIT_DIR --output GPS_JSON --date YYYY-MM-DD --timezone ZONE`调用包内官方SDK流程。`asr-json-sample`复用已完成同源/服务/模型短样本；核实NDJSON终止后`adopt-json-sample --protocol FILE --reason VERIFIED_EVIDENCE`导入正式成功缓存，重复导入不重复segment、不请求ASR。protocol JSON由真实响应确定，不靠脚本猜终止语义。
