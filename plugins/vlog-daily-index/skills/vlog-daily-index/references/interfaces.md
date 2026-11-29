@@ -40,11 +40,18 @@ vlog_daily_index.py publish --state LOCAL_STATE
 vlog_daily_index.py cleanup --state LOCAL_STATE
 ```
 
+仅当用户明确要求且 `init` 已完整探测所有来源均可读、`audio is false` 时，才可改用全静音入口；它不接受 service 或 protocol，且任何未完成探测、有声或不可读来源都不能恢复：
+
+```text
+vlog_daily_index.py init --source SOURCE --state LOCAL_STATE --temp LOCAL_TEMP --date YYYY-MM-DD --ffmpeg FFMPEG --ffprobe FFPROBE --no-asr
+vlog_daily_index.py continue-day --state LOCAL_STATE --gps GPS_JSON
+```
+
 `--blocks`/`--chunks` 是有界批次，用完当前批次继续同一state，不能当总预算。`--source-id` 可重复给来源id或相对文件名，适合3类小样；整日运行省略该筛选。
 
 `continue-day`是单协调器的自动续跑入口：每个≤5分钟源块只有一个在途任务，已验证媒体槽位可并行；未有图片时同时出图/WAV，已提取的块只补WAV。本地PCM块再切30秒ASR片，单ASR worker完整消费流；worker只返回结果，协调器写SQLite/manifest。新run的`block_visual_v1`仅按完整稳定块生成纯视觉包，ASR随后到达不改变其包身份，语义Agent的日汇总仍带全程适用音频转写；旧run缺省legacy保留既有包和缓存。ready/在途/派生空间阈值产生背压并保存原因，暂停后同state继续，不重抽成功块。显式纠正已有结果可用`import-results --refresh --source-id SOURCE_ID`重新校验，不触发模型或改原始转写。
 
-ASR协议JSON的终止条件必须来自真实完整响应：可以是`terminal_field/terminal_value`或明确的`final_event`，`text_field`必须存在于终止负载，`precision`为`chunk`或验证过的服务片段精度。支持`text/event-stream`（httpx-sse）和`application/x-ndjson`（HTTPX逐行+标准JSON解码）；完整响应不以EOF单独判成功。发现样本保存流事件与终止证据。配置错误不重试；未知状态全局gate持久阻断。显式恢复必须有旧任务已结束/服务恢复证据。
+常规有声模式的 ASR 协议JSON终止条件必须来自真实完整响应：可以是`terminal_field/terminal_value`或明确的`final_event`，`text_field`必须存在于终止负载，`precision`为`chunk`或验证过的服务片段精度。支持`text/event-stream`（httpx-sse）和`application/x-ndjson`（HTTPX逐行+标准JSON解码）；完整响应不以EOF单独判成功。发现样本保存流事件与终止证据。配置错误不重试；未知状态全局gate持久阻断。显式恢复必须有旧任务已结束/服务恢复证据。全静音模式不创建或解释此协议。
 
 已实测一种非diarize协议：`terminal_field=is_final`、`terminal_value=true`、`text_field=text`、`text_mode=deltas_before_final`、`precision=chunk`。末条text为空但is_final=true，全文来自此前增量，完整读至结束再提交；增量start/end未表现为可靠音频词时码。普通运行用`asr-json-sample`、`audio --discover`及核实后的`adopt-json-sample --protocol FILE --reason EVIDENCE`，不临时写客户端脚本；成功缓存复用，不重新转整片。
 

@@ -22,6 +22,9 @@ def extraction_options(m,frame=None):
 
 def init(args):
     if not 1<=args.vision_concurrency<=6: raise ValueError('vision_concurrency upper bound must be 1..6')
+    no_asr=getattr(args,'no_asr',False)
+    if not no_asr and not args.service: raise ValueError('--service is required unless --no-asr is explicit')
+    if no_asr and args.service: raise ValueError('--no-asr must not be combined with --service')
     source=Path(args.source).resolve()
     if not source.is_dir(): raise FileNotFoundError('Source root unavailable; pause, do not copy sources')
     run_id=args.run_id or dt.datetime.now().strftime('%Y%m%dT%H%M%S')+'-'+digest(str(source))[:8]
@@ -33,7 +36,7 @@ def init(args):
         if source==root or source in root.parents or root==source.parent: raise ValueError('State/temp must be local and outside source tree')
         store.local_nonsync(root)
         root.mkdir(parents=True,exist_ok=True)
-    m={'run_id':run_id,'state_dir':str(state),'temp_dir':str(temp),'status':'running','temporary_artifacts':[],'frames':[],'packages':[],'transcription':{},'config':{'source_root':str(source),'date':args.date,'timezone':'Asia/Shanghai','ffmpeg':args.ffmpeg,'ffprobe':args.ffprobe,'asr_service':args.service,'asr_model':asr.MODEL,'asr_concurrency':1,'vision_concurrency':args.vision_concurrency,'sample_interval':10,'schema_version':analysis.SCHEMA_VERSION,'prompt_version':analysis.PROMPT_VERSION},'sources':[],'versions':{'python':platform.python_version()}}
+    m={'run_id':run_id,'state_dir':str(state),'temp_dir':str(temp),'status':'running','temporary_artifacts':[],'frames':[],'packages':[],'transcription':{},'config':{'source_root':str(source),'date':args.date,'timezone':'Asia/Shanghai','ffmpeg':args.ffmpeg,'ffprobe':args.ffprobe,'asr_service':args.service,'asr_disabled':no_asr,'no_asr_probe_complete':False,'asr_model':asr.MODEL,'asr_concurrency':1,'vision_concurrency':args.vision_concurrency,'sample_interval':10,'schema_version':analysis.SCHEMA_VERSION,'prompt_version':analysis.PROMPT_VERSION},'sources':[],'versions':{'python':platform.python_version()}}
     host=getattr(args,'host','codex'); m['config']['host']=host; m['config']['model_roles']=dict(HOST_MODEL_ROLES[host])
     m['config'].update(supplement_mode='shot_v1',visual_package_mode='block_visual_v1',extraction_pipeline='select_first_v3',ready_package_limit=24,temp_limit_bytes=256*1024**3,min_free_bytes=5*1024**3)
     m['config']['asr_model']=getattr(args,'asr_model',asr.MODEL)
@@ -44,6 +47,12 @@ def init(args):
     for path in files:
         s=media.probe(path,args.ffprobe,source); m['sources'].append(s); save(m)
         print(json.dumps({'probed':s['relative_path'],'status':s['status'],'duration':s.get('duration'),'role':s.get('role')},ensure_ascii=False),flush=True)
+    if no_asr:
+        invalid=[s['relative_path'] for s in m['sources'] if s['status']!='ready' or s.get('audio') is not False]
+        if invalid:
+            State(state).close(); m['status']='invalid_no_asr'; save(m)
+            raise RuntimeError('--no-asr requires every source to be readable and ffprobe-confirmed without audio: '+', '.join(invalid))
+        m['config']['no_asr_probe_complete']=True
     if m['sources'] and not any(s['status']=='ready' for s in m['sources']):
         State(state).close(); save(m)
         raise RuntimeError(f'No readable sources: {json.dumps([{"source":s["relative_path"],"error":s.get("error")} for s in m["sources"]],ensure_ascii=False)}; state={state}; fix the cause and remove this state before re-init')
@@ -54,6 +63,18 @@ def selected_sources(m,args):
     sources=[s for s in m['sources'] if s['status']=='ready']
     if getattr(args,'source_id',None): sources=[s for s in sources if s['id'] in args.source_id or s['relative_path'] in args.source_id]
     return sources
+
+def no_asr_mode(m,args=None):
+    if not m['config'].get('asr_disabled'): return False
+    sources=m.get('sources',[])
+    if not m['config'].get('no_asr_probe_complete') or not sources or any(source.get('status')!='ready' or source.get('audio') is not False for source in sources):
+        raise ValueError('--no-asr requires complete probing and every source to be readable and ffprobe-confirmed without audio')
+    return True
+
+def run_protocol(m,args):
+    if no_asr_mode(m,args): return {}
+    if not args.protocol: raise ValueError('--protocol is required unless this run was initialized with --no-asr')
+    return read(args.protocol)
 
 def hardware(args):
     m=load(args); source=selected_sources(m,args)[0]
@@ -303,11 +324,13 @@ def _continue_day_parallel(args):
     """Bounded FFmpeg device slots, one ASR request, one manifest/SQLite writer."""
     from concurrent.futures import ThreadPoolExecutor,wait,FIRST_COMPLETED
     from types import SimpleNamespace
-    m=load(args); protocol=read(args.protocol); analysis.validate_itinerary(m.get('itinerary',{}).get('data'))
+    m=load(args); no_asr=no_asr_mode(m,args); protocol=run_protocol(m,args); analysis.validate_itinerary(m.get('itinerary',{}).get('data'))
     slots=m['config'].get('media_slots') or [m['hardware']['selected']]
     if not 1<=len(slots)<=4: raise ValueError('Configure one to four verified media slots')
     media.check_slot_devices(slots)
-    client=asr.ASRClient(m['config']['asr_service'],protocol=protocol,concurrency=1,model=m['config']['asr_model']); client.preflight()
+    client=None
+    if not no_asr:
+        client=asr.ASRClient(m['config']['asr_service'],protocol=protocol,concurrency=1,model=m['config']['asr_model']); client.preflight()
     state=State(m['state_dir']); pause=Path(m['state_dir'])/'pause-media.request'; gps_data=read(args.gps) if args.gps else None
     if gps_data: m['gps']={'path':args.gps,'quality':gps_data.get('quality'),'stops':gps_data.get('stops',[]),'gaps':gps_data.get('gaps',[]),'companion_confirmed':True}
     visual=m['config'].get('visual_package_mode')=='block_visual_v1'
@@ -442,9 +465,11 @@ def _continue_day_serial(args):
     """One coordinator commits state; local-WAV ASR overlaps one NAS media reader."""
     from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
     from types import SimpleNamespace
-    m=load(args); protocol=read(args.protocol); state=State(m['state_dir'])
+    m=load(args); no_asr=no_asr_mode(m,args); protocol=run_protocol(m,args); state=State(m['state_dir'])
     analysis.validate_itinerary(m.get('itinerary',{}).get('data'))
-    client=asr.ASRClient(m['config']['asr_service'],protocol=protocol,concurrency=1,model=m['config']['asr_model']); client.preflight()
+    client=None
+    if not no_asr:
+        client=asr.ASRClient(m['config']['asr_service'],protocol=protocol,concurrency=1,model=m['config']['asr_model']); client.preflight()
     if m.get('status')=='paused_error': m['status']='running'; save(m)
     pause=Path(m['state_dir'])/'pause-media.request'
     def media_worker(source,job):
@@ -603,6 +628,7 @@ def supplement(args):
 
 def audio(args):
     m=load(args); protocol=read(args.protocol) if args.protocol else None
+    if m['config'].get('asr_disabled'): raise ValueError('audio is unavailable for a --no-asr run')
     analysis.validate_itinerary(m.get('itinerary',{}).get('data'))
     client=asr.ASRClient(m['config']['asr_service'],protocol=protocol,model=m['config']['asr_model'])
     if args.acknowledge: client.acknowledge_terminal(args.acknowledge); return {'acknowledged':True}
@@ -878,6 +904,7 @@ def configure_source(args):
 
 def asr_json_sample(args):
     m=load(args); analysis.validate_itinerary(m.get('itinerary',{}).get('data'))
+    if m['config'].get('asr_disabled'): raise ValueError('asr-json-sample is unavailable for a --no-asr run')
     source=next((s for s in selected_sources(m,args) if asr.audio_plan(s)['chunks']),None)
     if source is None: raise ValueError('Choose a readable confirmed camera with audio')
     chunk=asr.audio_plan(source)['chunks'][0]; directory=Path(m['temp_dir'])/'asr-verification'; directory.mkdir(parents=True,exist_ok=True)
@@ -927,8 +954,12 @@ def final_review_package(args):
 
 def render(args):
     m=load(args)
-    client=asr.ASRClient(m['config']['asr_service'],model=m['config']['asr_model'])
-    m['asr_service_state']=read(client.gate) if client.gate.exists() else {'status':'not_started'}
+    if m['config'].get('asr_disabled'):
+        no_asr_mode(m)
+        m['asr_service_state']={'status':'not_applicable_no_audio'}
+    else:
+        client=asr.ASRClient(m['config']['asr_service'],model=m['config']['asr_model'])
+        m['asr_service_state']=read(client.gate) if client.gate.exists() else {'status':'not_started'}
     for source in m['sources']:
         if source['status']!='ready':
             m['transcription'].setdefault(source['id'],{'status':'unreadable_media','segments':[],'requests':0}); continue
@@ -968,7 +999,7 @@ def naming_apply(args):
 
 def main():
     parser=argparse.ArgumentParser(); sub=parser.add_subparsers(dest='action',required=True)
-    p=sub.add_parser('init'); p.add_argument('--source',required=True); p.add_argument('--state',required=True); p.add_argument('--temp',default=str(Path(os.environ.get('TEMP','/tmp'))/'vlog-index')); p.add_argument('--run-id'); p.add_argument('--date'); p.add_argument('--ffmpeg',required=True); p.add_argument('--ffprobe',required=True); p.add_argument('--service',required=True); p.add_argument('--host',choices=tuple(HOST_MODEL_ROLES),default='codex',help='Host runtime that dispatches the Agents; selects model_roles'); p.add_argument('--vision-concurrency',type=int,default=6,help='Dynamic host vision upper bound; actual free host capacity still applies')
+    p=sub.add_parser('init'); p.add_argument('--source',required=True); p.add_argument('--state',required=True); p.add_argument('--temp',default=str(Path(os.environ.get('TEMP','/tmp'))/'vlog-index')); p.add_argument('--run-id'); p.add_argument('--date'); p.add_argument('--ffmpeg',required=True); p.add_argument('--ffprobe',required=True); p.add_argument('--service'); p.add_argument('--no-asr',action='store_true',help='Permit no ASR endpoint only when every selected source is ffprobe-confirmed without audio'); p.add_argument('--host',choices=tuple(HOST_MODEL_ROLES),default='codex',help='Host runtime that dispatches the Agents; selects model_roles'); p.add_argument('--vision-concurrency',type=int,default=6,help='Dynamic host vision upper bound; actual free host capacity still applies')
     p.add_argument('--asr-model',default=asr.MODEL,help='Exact service model id; also part of the ASR cache key'); p.add_argument('--preview-lut-map',help='JSON mapping device:Log-token to explicitly matched local .cube files')
     funcs={'init':init,'hardware':hardware,'prepare':prepare,'packages':packages,'import-results':import_results,'continue-day':continue_day,'decide-supplement':decide_supplement,'supplement':supplement,'audio':audio,'daily-package':daily_package,'gps-review-package':gps_review_package,'attach-itinerary':attach_itinerary,'geography-package':geography_package,'import-geography':import_geography,'review-frames':review_frames,'render':render,'approve-final':approve_final,'publish':publish,'cleanup':cleanup,'status':lambda a:report.coverage(load(a))}
     funcs.update({'map-lookup':map_lookup,'subject-targets':subject_targets,'gps-build':gps_build,'configure-source':configure_source,'asr-json-sample':asr_json_sample,'adopt-json-sample':adopt_json_sample})
@@ -993,7 +1024,7 @@ def main():
         if name=='supplement': p.add_argument('--list-requests',action='store_true',help='Show candidate ids and ROOT decisions without extracting')
         if name=='approve-final': p.add_argument('--reviewer',choices=('ROOT',),required=True); p.add_argument('--reason',required=True); p.add_argument('--review-result',required=True)
         if name=='import-results': p.add_argument('--refresh',action='store_true',help='Revalidate an explicitly corrected existing result')
-        if name=='continue-day': p.add_argument('--protocol',required=True); p.add_argument('--gps'); p.add_argument('--garmin-companion',action='append')
+        if name=='continue-day': p.add_argument('--protocol'); p.add_argument('--gps'); p.add_argument('--garmin-companion',action='append')
         if name=='gps-review-package': p.add_argument('--gps',required=True); p.add_argument('--reason',required=True,help='Evidence confirming the supplied Garmin track accompanies this trip')
         if name=='attach-itinerary': p.add_argument('--itinerary',required=True); p.add_argument('--map-evidence')
         if name=='geography-package': p.add_argument('--daily',required=True); p.add_argument('--research-evidence',help='Sourced research notes; candidates remain subject to dedicated geography Agent review')
