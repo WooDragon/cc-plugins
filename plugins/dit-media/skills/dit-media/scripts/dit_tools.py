@@ -104,7 +104,8 @@ def verify_fastcopy(log_path, manifest, exit_code):
     for match in re.finditer(pattern, text, re.M):
         path, size, sha = match.groups()
         logged_path = Path(path)
-        require(logged_path.is_absolute() and logged_path.is_file(), 'FastCopy log path must be an existing absolute file')
+        require(logged_path.is_absolute() and logged_path.is_file() and not logged_path.is_symlink(),
+                'FastCopy log path must be an existing absolute non-symlink file')
         resolved = logged_path.resolve()
         require(not is_lrf_proxy(logged_path) and not is_lrf_proxy(resolved),
                 'LRF proxies are excluded from new transfers')

@@ -25,6 +25,14 @@ class BookkeepingTests(unittest.TestCase):
         self.row.update({'路径': self.media.name, '原名': 'original.MP4', '来源': '卡:DCIM/original.MP4',
                          '大小': '7', '状态': '已归档', '校验': '仅长度核对'})
 
+    def symlink_or_skip(self, link, target):
+        try:
+            link.symlink_to(target)
+        except OSError as exc:
+            if os.name == 'nt' and exc.winerror == 1314:
+                self.skipTest('Windows test account cannot create symlinks')
+            raise
+
     def test_append_apply_and_idempotent(self):
         plan = d.make_plan(self.root, self.index, [{'before': None, 'after': self.row}])
         self.assertEqual(d.apply_plan(plan)['total_rows'], 1)
@@ -165,21 +173,20 @@ class BookkeepingTests(unittest.TestCase):
     def test_fastcopy_rejects_symlink_mapping_and_resolved_lrf_log_path(self):
         proxy = self.root / 'Copied.LrF'; proxy.write_bytes(b'proxy')
         alias = self.root / 'stage.MP4'
-        try:
-            alias.symlink_to(proxy)
-        except OSError as exc:
-            if os.name == 'nt' and exc.winerror == 1314:
-                self.skipTest('Windows test account cannot create symlinks')
-            raise
+        self.symlink_or_skip(alias, proxy)
         log = self.root / 'transfer.log'
         log.write_text(self.log().replace(str(self.media), str(proxy)).replace(' 7 ', ' 5 '), encoding='utf-8')
         with self.assertRaisesRegex(ValueError, 'LRF proxies'):
             d.verify_fastcopy(log, [{'path': str(alias), 'size': 5}], 0)
         regular = self.root / 'regular.MP4'; regular.write_bytes(b'proxy')
-        alias.unlink(); alias.symlink_to(regular)
-        log.write_text(self.log().replace(str(self.media), str(alias)).replace(' 7 ', ' 5 '), encoding='utf-8')
+        alias.unlink(); self.symlink_or_skip(alias, regular)
+        log.write_text(self.log().replace(str(self.media), str(regular)).replace(' 7 ', ' 5 '), encoding='utf-8')
         with self.assertRaisesRegex(ValueError, 'non-symlink'):
             d.verify_fastcopy(log, [{'path': str(alias), 'size': 5}], 0)
+        log_alias = self.root / 'logged.MP4'; self.symlink_or_skip(log_alias, regular)
+        log.write_text(self.log().replace(str(self.media), str(log_alias)).replace(' 7 ', ' 5 '), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'log path must be an existing absolute non-symlink'):
+            d.verify_fastcopy(log, [{'path': str(regular), 'size': 5}], 0)
 
     def test_fastcopy_grouped_verify_count(self):
         log = self.root / 'grouped.log'
@@ -247,7 +254,7 @@ class BookkeepingTests(unittest.TestCase):
 
     def test_sha256_manifests_reject_lrf_symlink_alias(self):
         proxy = self.root / 'Copied.LrF'; proxy.write_bytes(b'proxy')
-        alias = self.root / 'stage.MP4'; alias.symlink_to(proxy)
+        alias = self.root / 'stage.MP4'; self.symlink_or_skip(alias, proxy)
         sha = hashlib.sha256(b'proxy').hexdigest()
         source_log, target_log = self.root / 'source.sha256', self.root / 'target.sha256'
         source_log.write_text(f'{sha}  {alias}\n', encoding='utf-8')
