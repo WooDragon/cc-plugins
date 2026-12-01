@@ -271,12 +271,12 @@ gh api repos/{owner}/{repo} --jq .delete_branch_on_merge   # 回读确认
 ```
 
 - 对 fork 提交的 PR，决定是否删除 head 分支的是 **fork 仓库自己的设置**，不是 base 仓库的开关（官方原文：*"GitHub uses the Automatically delete head branches setting on the head repository (the fork), not the base repository where the pull request is merged."*）。自动删除需要同时满足：fork 开启该设置、合并者对 fork 有 write 权限；缺一条就不删，有 fork write 权限的人可在已合并 PR 页面手动删。
-- 与合并时的 `gh pr merge --delete-branch` 互补：后者是单 PR 动作，且**合并后会同时删远端和本地分支**；前者让远端默认行为一致，两者可以并存。
+- 与合并时的 `gh pr merge --delete-branch` 互补：后者是单 PR 动作，且**合并后会同时删远端和本地分支**（同仓 PR；fork PR 的远端分支按上一条规则处理）；前者让远端默认行为一致，两者可以并存。
 - 远端分支被删不会同步到本地：合并后先 `git fetch --prune`，再判断本地分支能不能删。squash 合并后分支提交不是 base 的祖先，`git branch -d` 会拒绝。删本地分支前先核对 `gh pr view <n> --json state,headRefOid`（`<n>` 为 PR 号，`state` 须为 `MERGED`，`headRefOid` 是该 PR 的 head）与 `git rev-parse <branch>`（`<branch>` 为本地分支）是否相等；两者相等且 PR 已合并，才用 `git branch -D`，不相等说明本地还有没进 PR 的提交，先停下来核实，不要删。PR 在别处合并或合并时没带 `--delete-branch` 时，本地分支只能靠这一步手工清。
 
 **CI runner 不用 GitHub 托管的 macOS runner**——`runs-on` 不写 `macos-*`：
 
 - 原因：用它迁就测试里的 macOS 假设，会把「测试其实依赖 macOS」这个缺陷藏起来；计费上 macOS 也只在私有仓库里才有更高倍率。
 - 默认 `ubuntu-latest`。确有 macOS 行为要验证时，用 self-hosted runner 或本机验证，不拿托管 macOS runner 当捷径。
-- self-hosted runner 不是无条件的替代：公开仓库几乎不应接自托管 runner——fork PR 能在 runner 上执行任意代码、污染环境（官方立场：almost never）；self-hosted 只用于私有仓库，或只接不会运行 fork PR 代码的事件（`push`、`workflow_dispatch`）。公开仓库要验证 macOS 行为，就在本机验证。
+- self-hosted runner 不是无条件的替代：公开仓库几乎不应接自托管 runner（官方立场：almost never）——任何人都能对公开仓库提 PR，并可通过改写 workflow 把作业落到已注册的 self-hosted runner 上执行任意代码、污染环境；自己仓库的 workflow 只监听 push 不构成安全边界。self-hosted 只用于私有仓库或 PR 来源受控的场景。公开仓库要验证 macOS 行为，就在本机验证。
 - 需要多平台矩阵时，Linux 是必跑项；macOS 只能作为额外的 self-hosted job 存在，不能替代 Linux。
