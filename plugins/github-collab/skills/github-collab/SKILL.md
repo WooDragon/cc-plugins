@@ -1,7 +1,7 @@
 ---
 name: github-collab
 description: |
-  GitHub 管理者与协作者工作流：对齐、分派或自认领 issue，选择同仓分支或 fork，提交 PR、响应 review、审批与合并；配置协作者权限、分支保护和 CODEOWNERS，排查 PR BLOCKED/REVIEW_REQUIRED、CI 失败或 pending、未解决 review、分支落后及合并权限问题。适用于已有或准备配置受保护 main 的仓库；AI 评审调用使用 pr-review。
+  GitHub 管理者与协作者工作流：对齐、分派或自认领 issue，选择同仓分支或 fork，提交 PR、响应 review、审批与合并；配置协作者权限、分支保护、CODEOWNERS、合并后自动删除 head 分支与 CI runner 选型（不用 GitHub 托管的 macOS runner），排查 PR BLOCKED/REVIEW_REQUIRED、CI 失败或 pending、未解决 review、分支落后及合并权限问题。适用于已有或准备配置受保护 main 的仓库；AI 评审调用使用 pr-review。
 ---
 
 # GitHub 协作模式：管理者与协作者怎么干活
@@ -258,3 +258,25 @@ gh api repos/{owner}/{repo}/branches/{branch}/protection
 2. **required status checks 选到带触发条件的 job，check 永久 pending**：如果某个 job 有 `if: github.event_name == 'push'` 之类的条件，它在 PR 事件上根本不会运行，对应的 check 永远显示 pending，所有 PR 永久卡住。选 required checks 时确认该 job 在 `pull_request` 事件下会真正跑。
 3. **CODEOWNERS 只在默认分支上生效**：必须先把 CODEOWNERS 文件本身合入默认分支，"Require review from Code Owners" 这条保护规则才会真正生效，两者有先后依赖。
 4. **「纯文档 PR 跑全套 CI」与「`paths-ignore` 撞陷阱②」是伪二分**：正确做法是把「跑不跑重活」和「required check 是否满足」拆开。重 workflow 用 `paths` / `paths-ignore` 过滤，只在代码路径运行；另建一个 always-on 的轻量 required check（例如 changes 检测 job：文档 PR 直接 success，代码 PR 校验重 workflow 的结论），把它设为唯一 required status。不应把 path 过滤的重 workflow 设为唯一 required check——否则它在文档 PR 上永久 pending，根因同陷阱②。
+
+### 仓库维护基线
+
+一项仓库设置加一条 CI 编写约束，默认按这个来。设置部分适用于自己拥有（个人或组织）的仓库；fork 出来的仓库改不了上游设置。
+
+**合并后自动删除 head 分支**——避免每次合并都在远端留下源分支：
+
+```bash
+gh api -X PATCH repos/{owner}/{repo} -F delete_branch_on_merge=true
+gh api repos/{owner}/{repo} --jq .delete_branch_on_merge   # 回读确认
+```
+
+- 对 fork 提交的 PR，决定是否删除 head 分支的是 **fork 仓库自己的设置**，不是 base 仓库的开关（官方原文：*"GitHub uses the Automatically delete head branches setting on the head repository (the fork), not the base repository where the pull request is merged."*）。自动删除需要同时满足：fork 开启该设置、合并者对 fork 有 write 权限；缺一条就不删，有 fork write 权限的人可在已合并 PR 页面手动删。
+- 与合并时的 `gh pr merge --delete-branch` 互补：后者是单 PR 动作，且**合并后会同时删远端和本地分支**（同仓 PR；fork PR 的远端分支按上一条规则处理）；前者让远端默认行为一致，两者可以并存。
+- 远端分支被删不会同步到本地：合并后先 `git fetch --prune`，再判断本地分支能不能删。squash 合并后分支提交不是 base 的祖先，`git branch -d` 会拒绝。删本地分支前先核对 `gh pr view <n> --json state,headRefOid`（`<n>` 为 PR 号，`state` 须为 `MERGED`，`headRefOid` 是该 PR 的 head）与 `git rev-parse <branch>`（`<branch>` 为本地分支）是否相等；两者相等且 PR 已合并，才用 `git branch -D`，不相等说明本地还有没进 PR 的提交，先停下来核实，不要删。PR 在别处合并或合并时没带 `--delete-branch` 时，本地分支只能靠这一步手工清。
+
+**CI runner 不用 GitHub 托管的 macOS runner**——`runs-on` 不写 `macos-*`：
+
+- 原因：用它迁就测试里的 macOS 假设，会把「测试其实依赖 macOS」这个缺陷藏起来；计费上 macOS 也只在私有仓库里才有更高倍率。
+- 默认 `ubuntu-latest`。确有 macOS 行为要验证时，用 self-hosted runner 或本机验证，不拿托管 macOS runner 当捷径。
+- self-hosted runner 不是无条件的替代：公开仓库几乎不应接自托管 runner（官方立场：almost never）——任何人都能对公开仓库提 PR，并可通过改写 workflow 把作业落到已注册的 self-hosted runner 上执行任意代码、污染环境；自己仓库的 workflow 只监听 push 不构成安全边界。self-hosted 只用于私有仓库或 PR 来源受控的场景。公开仓库要验证 macOS 行为，就在本机验证。
+- 需要多平台矩阵时，Linux 是必跑项；macOS 只能作为额外的 self-hosted job 存在，不能替代 Linux。
