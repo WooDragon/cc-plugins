@@ -1,7 +1,7 @@
 ---
 name: github-collab
 description: |
-  GitHub 管理者与协作者工作流：对齐、分派或自认领 issue，选择同仓分支或 fork，提交 PR、响应 review、审批与合并；配置协作者权限、分支保护和 CODEOWNERS，排查 PR BLOCKED/REVIEW_REQUIRED、CI 失败或 pending、未解决 review、分支落后及合并权限问题。适用于已有或准备配置受保护 main 的仓库；AI 评审调用使用 pr-review。
+  GitHub 管理者与协作者工作流：对齐、分派或自认领 issue，选择同仓分支或 fork，提交 PR、响应 review、审批与合并；配置协作者权限、分支保护、CODEOWNERS、合并后自动删除 head 分支与 CI runner 选型（不用 GitHub 托管的 macOS runner），排查 PR BLOCKED/REVIEW_REQUIRED、CI 失败或 pending、未解决 review、分支落后及合并权限问题。适用于已有或准备配置受保护 main 的仓库；AI 评审调用使用 pr-review。
 ---
 
 # GitHub 协作模式：管理者与协作者怎么干活
@@ -258,3 +258,24 @@ gh api repos/{owner}/{repo}/branches/{branch}/protection
 2. **required status checks 选到带触发条件的 job，check 永久 pending**：如果某个 job 有 `if: github.event_name == 'push'` 之类的条件，它在 PR 事件上根本不会运行，对应的 check 永远显示 pending，所有 PR 永久卡住。选 required checks 时确认该 job 在 `pull_request` 事件下会真正跑。
 3. **CODEOWNERS 只在默认分支上生效**：必须先把 CODEOWNERS 文件本身合入默认分支，"Require review from Code Owners" 这条保护规则才会真正生效，两者有先后依赖。
 4. **「纯文档 PR 跑全套 CI」与「`paths-ignore` 撞陷阱②」是伪二分**：正确做法是把「跑不跑重活」和「required check 是否满足」拆开。重 workflow 用 `paths` / `paths-ignore` 过滤，只在代码路径运行；另建一个 always-on 的轻量 required check（例如 changes 检测 job：文档 PR 直接 success，代码 PR 校验重 workflow 的结论），把它设为唯一 required status。不应把 path 过滤的重 workflow 设为唯一 required check——否则它在文档 PR 上永久 pending，根因同陷阱②。
+
+### 仓库维护基线
+
+两项默认开启的仓库设置。适用于自己拥有（个人或组织）的仓库；fork 出来的仓库改不了上游设置，不适用。
+
+**合并后自动删除 head 分支**——避免每次合并都在远端留下源分支：
+
+```bash
+gh api -X PATCH repos/{owner}/{repo} -F delete_branch_on_merge=true
+gh api repos/{owner}/{repo} --jq .delete_branch_on_merge   # 回读确认
+```
+
+- 只作用于同仓 PR；fork PR 的源分支在 fork 仓里，上游合并删不到它。
+- 与合并时的 `gh pr merge --delete-branch` 互补：后者是单 PR 动作，前者让默认行为一致，两者可以并存。
+- 远端分支被删不会同步到本地：合并后先 `git fetch --prune`，再判断本地分支能不能删。squash 合并后分支提交不是 base 的祖先，`git branch -d` 会拒绝——先确认 squash commit 已落在 base 上（`git log origin/main --oneline -1`，换成实际 base 分支名），再用 `git branch -D`。
+
+**CI runner 不用 GitHub 托管的 macOS runner**——`runs-on` 不写 `macos-*`：
+
+- 原因：macOS runner 分钟倍率最高、排队最久；更重要的是，用它迁就测试里的 macOS 假设，会把「测试其实依赖 macOS」这个缺陷藏起来。
+- 默认 `ubuntu-latest`。确有 macOS 行为要验证时，用 self-hosted runner 或本机验证，不拿托管 macOS runner 当捷径。
+- 需要多平台矩阵时，Linux 是必跑项；macOS 只能作为额外的 self-hosted job 存在，不能替代 Linux。
