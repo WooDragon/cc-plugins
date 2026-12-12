@@ -427,3 +427,100 @@ def cut_audio_blocks(blocks,start,end,output):
 def unchanged(source):
     path=Path(source['path']); st=path.stat()
     return st.st_size==source['size'] and st.st_mtime_ns==source['mtime_ns'] and all(Path(x['path']).stat().st_size==x['size'] and Path(x['path']).stat().st_mtime_ns==x['mtime_ns'] and file_hash(x['path'])==x['sha256'] for x in source['sidecars'])
+
+
+def review_source(manifest, source_id):
+    """Resolve only registered source identities; never accept host-supplied paths."""
+    matches=[s for s in manifest.get('sources',[]) if s['id']==source_id]
+    if len(matches)!=1: raise ValueError('Unknown review source identity')
+    source=matches[0]; root=Path(manifest['config']['source_root']).resolve()
+    path=Path(source['path']).resolve()
+    if not path.is_relative_to(root) or path==root: raise ValueError('Review source escapes registered root')
+    if not path.is_file(): raise FileNotFoundError('Review source is offline')
+    if not unchanged(source): raise ValueError('Review source changed since registration')
+    if source.get('status')!='ready': raise ValueError('Review source is not decodable')
+    return source
+
+def review_interval(start,end,duration):
+    if any(type(v) not in (int,float) or not math.isfinite(v) for v in (start,end,duration)) or not 0<=start<end<=duration:
+        raise ValueError('Review interval must be nonempty and within source duration')
+    return float(start),float(end)
+
+def prepare_review_clip(manifest,request):
+    """A decoded short clip is execution material, never proof of host observation."""
+    source=review_source(manifest,request['source_id'])
+    start,end=review_interval(request['start'],request['end'],source['duration'])
+    directory=Path(manifest['temp_dir'])/'review-video'; directory.mkdir(parents=True,exist_ok=True)
+    key=digest({'pipeline':'video_origin_v4','source':{k:source.get(k) for k in ('id','size','mtime_ns')},'start':start,'end':end})
+    path=directory/(key+'.mp4'); meta=path.with_suffix('.json')
+    if path.is_file() and meta.is_file():
+        record=json.loads(meta.read_text())
+        if record.get('sha256')==file_hash(path): return record
+    temporary=path.with_suffix('.partial.mp4')
+    try:
+        raw=source.get('probe',{}); video=next((r for r in raw.get('streams',[]) if r.get('codec_type')=='video'),{})
+        video_origin=float(video.get('start_time',source.get('start_pts',0)) or 0)
+        container_origin=float(raw.get('format',{}).get('start_time',0) or 0)
+        seek=start+video_origin-container_origin
+        if not math.isfinite(seek) or seek<0: raise ValueError('Cannot map source video origin to container seek clock')
+        command([manifest['config']['ffmpeg'],'-hide_banner','-loglevel','error','-ss',seek,'-i',source['path'],'-t',end-start,'-map','0:v:0','-map','0:a?','-fps_mode','vfr','-enc_time_base:v','-1','-c:v','libx264','-preset','fast','-crf','20','-c:a','aac','-y',temporary])
+        if not temporary.is_file() or not temporary.stat().st_size: raise ValueError('Empty review clip')
+        check=json.loads(command([manifest['config']['ffprobe'],'-v','error','-show_streams','-show_format','-of','json',temporary],120).stdout)
+        stream=next((r for r in check.get('streams',[]) if r.get('codec_type')=='video'),None)
+        actual_duration=float((stream or {}).get('duration') or 0)
+        video_start=float((stream or {}).get('start_time') or 0)
+        if not stream or not stream.get('width') or not stream.get('height') or not math.isfinite(actual_duration) or actual_duration<=0 or not math.isfinite(video_start) or video_start<0: raise ValueError('Review clip has no valid decoded video stream interval')
+        if video_start>=end-start: raise ValueError('Review clip video lies outside the requested interval')
+        os.replace(temporary,path)
+        record={'source_id':source['id'],'start':start,'end':end,'clip_offset':start,'container_seek':seek,'source_video_origin':video_origin,'container_origin':container_origin,'video_start':video_start,'video_duration':actual_duration,'path':str(path),'sha256':file_hash(path),'status':'prepared'}
+        from .store import dump
+        dump(meta,record)
+        manifest.setdefault('temporary_artifacts',[]).extend(x for x in (str(path),str(meta)) if x not in manifest.get('temporary_artifacts',[]))
+        return record
+    finally:
+        temporary.unlink(missing_ok=True)
+
+def observed_source_range(observed,request,source):
+    """Map actual host coverage via seconds or exact rational PTS, never nominal FPS."""
+    from fractions import Fraction
+    start,end=observed.get('start'),observed.get('end'); domain=observed.get('domain')
+    if any(type(v) not in (int,float) or not math.isfinite(v) for v in (start,end)) or start>=end:
+        raise ValueError('Successful observation requires a verifiable actual range')
+    selected_parts=None
+    if domain=='clip_seconds':
+        prepared=request.get('prepared_clip',{})
+        parts=prepared.get('parts',[])
+        if parts:
+            offset=observed.get('clip_offset')
+            selected_parts=[p for p in parts if p['clip_offset']==offset]
+            if not selected_parts: raise ValueError('Multiple extracted parts require their registered clip_offset')
+        else: offset=prepared.get('clip_offset',request['start'])
+        start+=offset; end+=offset
+    elif domain=='pts':
+        tb=Fraction(str(observed.get('time_base','0')))
+        first=observed.get('first_pts')
+        if tb<=0 or type(first) not in (int,float) or not math.isfinite(first): raise ValueError('PTS mapping requires time_base and first_pts')
+        # first_pts is the source video stream origin, not an extracted-clip origin.
+        video=next((s for s in source.get('probe',{}).get('streams',[]) if s.get('codec_type')=='video'),{})
+        if str(video.get('time_base'))!=str(observed['time_base']) or 'start_pts' not in video or abs(float(video['start_pts'])-first)>1e-6:
+            raise ValueError('PTS clock does not match registered source stream')
+        start=float((Fraction(str(start))-Fraction(str(first)))*tb); end=float((Fraction(str(end))-Fraction(str(first)))*tb)
+    elif domain!='source_seconds': raise ValueError('Unknown observed time domain')
+    # Clamp floating-point boundary noise only; out-of-range host claims are errors.
+    tolerance=1e-6
+    if start<request['start']-tolerance or end>request['end']+tolerance: raise ValueError('Actual observation exceeds requested source interval')
+    start=max(request['start'],start); end=min(request['end'],end)
+    prepared=request.get('prepared_clip',{})
+    parts=prepared.get('parts',[]) or ([prepared] if prepared.get('status')=='prepared' else [])
+    if parts:
+        ranges=[]
+        for part in selected_parts if selected_parts is not None else parts:
+            origin=part.get('clip_offset',part['start'])
+            local_start=part.get('video_start',0)
+            length=part.get('video_duration',part['end']-origin)
+            if any(type(v) not in (int,float) or not math.isfinite(v) for v in (origin,local_start,length)) or local_start<0 or length<=0: raise ValueError('Invalid extracted video interval')
+            a=max(part['start'],origin+local_start); b=min(part['end'],origin+local_start+length)
+            if a-tolerance<=start<end<=b+tolerance: ranges.append((a,b))
+        if not ranges: raise ValueError('Observation exceeds actual extracted video coverage')
+        a,b=ranges[0]; start=max(a,start); end=min(b,end)
+    return review_interval(start,end,source['duration'])

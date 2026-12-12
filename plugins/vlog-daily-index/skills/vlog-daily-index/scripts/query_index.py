@@ -13,7 +13,7 @@ from pathlib import Path, PurePosixPath
 import re
 import sys
 
-from vlog_index.store import NAMING_INDEX_COLUMNS, digest, publication_snapshot, read
+from vlog_index.store import NAMING_INDEX_COLUMNS, digest, publication_snapshot, read, current_visual_changes
 
 TABLES = ('dit', 'sources', 'findings', 'clips', 'transcripts')
 
@@ -202,7 +202,7 @@ def interval(value):
     start, end = value['start'], value['end']
     if any(isinstance(n, bool) or not isinstance(n, (int, float)) or not math.isfinite(n) for n in (start, end)) or start < 0 or end < start:
         raise ValueError('Invalid clip/transcript interval')
-    if value.get('precision') not in ('sampled_frames', 'decoded_frame_pts', 'chunk', 'service_segment'):
+    if value.get('precision') not in ('sampled_frames', 'decoded_frame_pts', 'chunk', 'service_segment', 'video_interval'):
         raise ValueError('Unsupported clip/transcript precision')
     return start, end, value['precision']
 
@@ -266,6 +266,7 @@ def publication_rows(root, location):
         for segment in result.get('segments', []):
             if not isinstance(segment,dict) or not isinstance(segment.get('text',''),str): raise ValueError('Invalid transcript text')
             if segment.get('source_id', sid) != sid: raise ValueError('Transcript source mismatch')
+            if segment.get('precision')=='video_interval': raise ValueError('Transcript cannot claim video precision')
             interval(segment)
     geography=index.get('geography',{})
     if not isinstance(geography,dict) or not isinstance(geography.get('associations',[]),list): raise ValueError('Invalid geography structure')
@@ -297,7 +298,7 @@ def replace_unit(db, scope, root, kind, data):
             for clip_no, clip in enumerate(finding['clips']):
                 start,end,precision = interval(clip)
                 db.execute('INSERT INTO clips VALUES (?,?,?,?,?,?,?,?)', [scope,fid,clip_no,clip['source_id'],start,end,precision,json_text(clip['evidence_ids'])])
-    for number,entry in enumerate(index.get('visual_changes',[]),1):
+    for number,entry in enumerate(current_visual_changes(index),1):
         c=entry['change'];fid=f'visual_change:{number}';clip=c['clip'];start,end,precision=interval(clip)
         db.execute('INSERT INTO findings VALUES (?,?,?,?,?,?,?)',[scope,fid,'visual_change',c['topic']+': '+c['claim_type'],c['description'],json_text(None),json_text(entry)])
         db.execute('INSERT INTO clips VALUES (?,?,?,?,?,?,?,?)',[scope,fid,0,clip['source_id'],start,end,precision,json_text(clip['evidence_ids'])])

@@ -1,7 +1,7 @@
 """Harness task packages and strict evidence/coverage validation."""
 from __future__ import annotations
 from typing import Literal
-import datetime as dt, re
+import datetime as dt, re, copy, math, subprocess
 from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .store import digest, dump, read, file_hash
@@ -231,7 +231,7 @@ def final_review_bindings(manifest,daily):
         path=state/'analysis'/(package['id']+'.json')
         if package['status']=='success' and path.is_file(): records.append({'package_id':package['id'],'sha256':file_hash(path)})
     final_dir=state/'final'
-    return {**geography_bindings(manifest,daily),'gps_context_sha256':digest(manifest.get('gps',{})),'source_context_sha256':digest([{k:s.get(k) for k in ('id','status','role','metadata','size','mtime_ns','sidecars')} for s in manifest.get('sources',[])]),'geography_sha256':geography['sha256'],'transcription_sha256':digest(manifest.get('transcription',{})),'visual_records_sha256':digest(records),'subject_targets_sha256':digest(manifest.get('subject_review_targets',[])),'supplement_decisions_sha256':digest({'pending':manifest.get('supplemental_pending',[]),'decisions':manifest.get('supplemental_decisions',{}),'plans':manifest.get('supplemental_plans',{})}),'review_context_sha256':digest(manifest.get('final_review_context',{})),'rendered_files_sha256':digest({p.name:file_hash(p) for p in final_dir.glob('AI_*') if p.is_file()})}
+    return {**geography_bindings(manifest,daily),'gps_context_sha256':digest(manifest.get('gps',{})),'source_context_sha256':digest([{k:s.get(k) for k in ('id','status','role','metadata','size','mtime_ns','sidecars')} for s in manifest.get('sources',[])]),'geography_sha256':geography['sha256'],'transcription_sha256':digest(manifest.get('transcription',{})),'visual_records_sha256':digest(records),'subject_targets_sha256':digest(manifest.get('subject_review_targets',[])),'supplement_decisions_sha256':digest({'pending':manifest.get('supplemental_pending',[]),'decisions':manifest.get('supplemental_decisions',{}),'plans':manifest.get('supplemental_plans',{})}),'video_evidence_sha256':digest(manifest.get('video_observations',[])),'review_revision_sha256':digest(manifest.get('review_revision',{})),'review_context_sha256':digest(manifest.get('final_review_context',{})),'rendered_files_sha256':digest({p.name:file_hash(p) for p in final_dir.glob('AI_*') if p.is_file()})}
 
 REVIEW_DIMENSIONS={'itinerary_vs_actual','gps_route_and_stops','time_place_consistency','visual_and_transcription','subject_landmarks','supplement_decisions'}
 
@@ -239,6 +239,9 @@ def validate_final_review(value,package):
     if value.get('reviewer')!='ROOT' or value.get('package_id')!=package['package_id'] or value.get('conclusion')!='approved' or not str(value.get('reason','')).strip(): raise ValueError('ROOT substantive final review is missing or belongs to another evidence package')
     if not REVIEW_DIMENSIONS<=set(value.get('checked_dimensions',[])): raise ValueError('Final review must address itinerary, GPS/stops, time/place, visual/ASR, subjects and supplements')
     issues=value.get('issues',[])
+    outstanding=(package.get('review_revision') or {}).get('unresolved',[])
+    resolved={i.get('id') for i in issues if i.get('id') and i.get('status') in ('resolved','accepted_limitation') and str(i.get('disposition','')).strip()}
+    if any(i.get('blocking') and i.get('status') not in ('resolved','accepted_limitation') and i.get('id') not in resolved for i in outstanding): raise ValueError('Merged correction retains unresolved blocking issues')
     if value.get('blocking_remaining')!=0 or any(i.get('blocking') and i.get('status') not in ('resolved','accepted_limitation') for i in issues): raise ValueError('Unresolved blocking issues prohibit publication')
     if any(not str(i.get('disposition','')).strip() for i in issues): raise ValueError('Every review issue needs an explicit disposition')
     return value
@@ -246,7 +249,7 @@ def validate_final_review(value,package):
 class Evidence(BaseModel):
     model_config=ConfigDict(extra='forbid')
     source_id:str; start:float=Field(ge=0); end:float=Field(ge=0)
-    precision:Literal['sampled_frames','chunk','service_segment','decoded_frame_pts']
+    precision:Literal['sampled_frames','chunk','service_segment','decoded_frame_pts','video_interval']
     evidence_ids:list[str]=Field(min_length=1)
     @model_validator(mode='after')
     def ordered(self):
@@ -278,11 +281,14 @@ class DailyResult(BaseModel):
     events:list[Finding]
     interest_points:list[Finding]
     visual_changes:list[dict]|None=None
+    visual_change_dispositions:list[dict]|None=None
 
 def validate_daily(value,manifest,validated_results):
     """The semantic Agent supplies semantic merging; deterministic code checks provenance."""
     parsed=DailyResult.model_validate(value).model_dump()
     if 'visual_changes' not in value:parsed.pop('visual_changes',None)
+    if 'visual_change_dispositions' not in value:parsed.pop('visual_change_dispositions',None)
+    validate_revision_result(parsed,manifest)
     if manifest.get('shot_records'):
         if 'visual_changes' not in value or value['visual_changes'] is None:raise ValueError('Daily result must explicitly assess validated shot changes')
         from .shot_supplement import validate_daily_changes
@@ -291,7 +297,11 @@ def validate_daily(value,manifest,validated_results):
     analysed={fid for p in manifest['packages'] if p['status']=='success' for fid in p['core_frame_ids']}
     evidence={f['id']:f for f in manifest.get('frames',[])+manifest.get('supplemental_frames',[]) if f['id'] in analysed}
     frame_ids=set(evidence)
+    video=validated_video_evidence(manifest)
+    if set(video)&frame_ids: raise ValueError('Video evidence identity collides with a frame')
+    evidence.update(video)
     for entry in manifest.get('transcription',{}).values():
+        if any(s['id'] in video for s in entry.get('segments',[])): raise ValueError('Video evidence identity collides with a transcript')
         evidence.update({s['id']:s for s in entry.get('segments',[])})
     sources={s['id']:s for s in manifest['sources']}
     if not set(parsed['summary_evidence_ids'])<=evidence.keys(): raise ValueError('Daily summary cites unknown or unanalysed evidence')
@@ -311,13 +321,19 @@ def validate_daily(value,manifest,validated_results):
                 if 'time' in e and not c['start']-0.25<=e['time']<=c['end']+0.25: raise ValueError('Daily frame outside clip')
                 if 'start' in e and not (e['start']<=c['end'] and e['end']>=c['start']): raise ValueError('Daily transcript outside clip')
             cited=[evidence[eid] for eid in c['evidence_ids']]
-            if not any(eid in frame_ids for eid in c['evidence_ids']):
+            videos=[video[eid] for eid in c['evidence_ids'] if eid in video]
+            if videos and c['precision']!='video_interval' and not any(eid in frame_ids for eid in c['evidence_ids']): raise ValueError('Video observation cannot masquerade as actual frame evidence')
+            if c['precision']=='video_interval':
+                if not videos or not any('video' in e['modalities'] and e['start']<=c['start']<c['end']<=e['end'] for e in videos): raise ValueError('Video interval requires actual visual observation covering the event')
+            if videos and any(e['start']>c['start'] or e['end']<c['end'] for e in videos): raise ValueError('Event exceeds actual video observation')
+            if not any(eid in frame_ids for eid in c['evidence_ids']) and not videos:
                 speech=[e for e in cited if 'start' in e and 'end' in e]
                 if speech:
                     if c['precision'] in ('decoded_frame_pts','sampled_frames'): raise ValueError('ASR-only evidence cannot claim video-frame precision')
                     if any(e.get('precision','chunk')=='chunk' for e in speech) and c['precision']!='chunk': raise ValueError('Chunk transcription cannot be upgraded to service/word precision')
                     if abs(c['start']-min(e['start'] for e in speech))>0.001 or abs(c['end']-max(e['end'] for e in speech))>0.001:
                         raise ValueError('ASR-only clips must retain the cited transcription interval, not invented edit points')
+    validate_change_dispositions(parsed,manifest,evidence)
     return parsed
 
 def make_packages(source,frames,transcripts,output_dir,gps=None,size=10,visual_mode=None):
@@ -382,6 +398,7 @@ def validate_dynamic_request(package,request,source=None,strict=True):
 
 def validate_result(package,result):
     parsed=Result.model_validate(result); data=parsed.model_dump()
+    if any(c['precision']=='video_interval' for item in data['events']+data['interest_points'] for c in item['clips']): raise ValueError('Initial frame packages cannot supply video precision')
     if data['package_id']!=package['package_id']: raise ValueError('package id mismatch')
     all_frames={f['id']:f for f in package['frames']}; tr={t['id']:t for t in package['transcripts']}; allowed={**all_frames,**tr}
     analysed=data['analysed_frame_ids']
@@ -415,3 +432,132 @@ def merge_intervals(requests,duration,before=15,after=30):
         if merged and a<=merged[-1][1]: merged[-1][1]=max(b,merged[-1][1])
         else: merged.append([a,b])
     return merged
+
+
+def validated_video_evidence(manifest):
+    sources={s['id']:s for s in manifest.get('sources',[])}; evidence={}
+    requests={r['id']:r for r in manifest.get('video_requests',[])}
+    for row in manifest.get('video_observations',[]):
+        if row.get('status')!='success': continue
+        if row.get('id') in evidence or row.get('source_id') not in sources: raise ValueError('Invalid video evidence identity/source')
+        source=sources[row['source_id']]; request=requests.get(row.get('request_id'))
+        from .media import review_interval, observed_source_range
+        if not request or request['source_id']!=row['source_id']: raise ValueError('Video observation has no matching request')
+        start,end=review_interval(row.get('start'),row.get('end'),source['duration'])
+        mapped=observed_source_range(row.get('observed_range',{}),request,source)
+        if mapped!=(start,end): raise ValueError('Video observation source clock mapping changed')
+        if row.get('reviewer')!='ROOT' or not str(row.get('description','')).strip() or not row.get('modalities') or not set(row['modalities'])<= {'video','audio'}: raise ValueError('Video observation lacks actual modalities/provenance')
+        if row.get('source_fingerprint')!={k:source.get(k) for k in ('id','size','mtime_ns')}: raise ValueError('Video observation source fingerprint changed')
+        if 'audio' in row['modalities'] and source.get('audio') is not True: raise ValueError('Observation claims unavailable source audio')
+        evidence[row['id']]=row
+    return evidence
+
+def register_video_context(manifest,context):
+    from . import media
+    requests=copy.deepcopy(manifest.get('video_requests',[])); observations=copy.deepcopy(manifest.get('video_observations',[]))
+    by_id={r['id']:r for r in requests}
+    for raw in context.get('video_requests',[]):
+        if not isinstance(raw,dict) or not isinstance(raw.get('id'),str) or not raw['id'].strip() or not str(raw.get('conclusion','')).strip() or not isinstance(raw.get('alternatives'),list) or len(raw['alternatives'])<2 or any(not isinstance(a,str) or not a.strip() for a in raw['alternatives']): raise ValueError('Video request requires a retrieval conclusion and competing explanations')
+        if set(raw)-{'id','source_id','start','end','conclusion','alternatives'}: raise ValueError('Video request accepts only registered source identifiers and bounded questions')
+        old=by_id.get(raw['id'])
+        if old and any(old.get(k)!=v for k,v in raw.items()): raise ValueError('Video request identity reused with different input')
+        if old:
+            if old.get('prepared_clip',{}).get('status')!='failed': continue
+            requests.remove(old)
+        source=next((s for s in manifest['sources'] if s['id']==raw['source_id']),None)
+        if source is None: raise ValueError('Unknown review source')
+        media.review_interval(raw.get('start'),raw.get('end'),source['duration'])
+        row=copy.deepcopy(raw)
+        covered=sorted((max(row['start'],o['start']),min(row['end'],o['end']),o['id']) for o in observations if o.get('status')=='success' and o.get('source_id')==row['source_id'] and 'video' in o.get('modalities',[]) and o['start']<row['end'] and o['end']>row['start'])
+        cursor=row['start']; missing=[]
+        for a,b,eid in covered:
+            if a>cursor: missing.append((cursor,a))
+            cursor=max(cursor,b)
+        if cursor<row['end']: missing.append((cursor,row['end']))
+        row['reused_evidence_ids']=[eid for a,b,eid in covered]
+        try:
+            if not missing:
+                row['prepared_clip']={'status':'reused_observation','evidence_ids':row['reused_evidence_ids']}
+            else:
+                parts=[media.prepare_review_clip(manifest,{**row,'start':a,'end':b}) for a,b in missing]
+                row['prepared_clip']=parts[0] if len(parts)==1 else {'status':'prepared','parts':parts}
+        except (OSError,RuntimeError,ValueError,subprocess.TimeoutExpired) as exc: row['prepared_clip']={'status':'failed','error':str(exc)}
+        requests.append(row); by_id[row['id']]=row
+    by_observation={o['id']:o for o in observations}
+    existing={f['id'] for f in manifest.get('frames',[])+manifest.get('supplemental_frames',[])}|{s['id'] for e in manifest.get('transcription',{}).values() for s in e.get('segments',[])}
+    for raw in context.get('video_observations',[]):
+        if not isinstance(raw,dict) or not isinstance(raw.get('id'),str) or not raw['id'].strip() or raw['id'] in existing: raise ValueError('Invalid/colliding video observation ID')
+        if raw.get('id') in by_observation:
+            if by_observation[raw['id']].get('input_sha256')!=digest(raw): raise ValueError('Video observation identity reused')
+            continue
+        request=by_id.get(raw.get('request_id'))
+        if raw.get('reviewer')!='ROOT' or not request or raw.get('source_id')!=request['source_id']: raise ValueError('Video observation requires ROOT and matching request/source')
+        row=copy.deepcopy(raw)
+        if raw.get('status')=='success':
+            source=media.review_source(manifest,raw['source_id'])
+            if request.get('prepared_clip',{}).get('status')!='prepared': raise ValueError('Failed extraction cannot yield successful video evidence')
+            if not raw.get('modalities') or not set(raw['modalities'])<= {'video','audio'} or not str(raw.get('description','')).strip(): raise ValueError('Actual observation modalities/content are required')
+            if 'audio' in raw['modalities'] and source.get('audio') is not True: raise ValueError('Observation claims unavailable source audio')
+            row['start'],row['end']=media.observed_source_range(raw.get('observed_range',{}),request,source)
+            row['precision']='video_interval'; row['source_fingerprint']={k:source.get(k) for k in ('id','size','mtime_ns')}
+        elif raw.get('status')!='failed' or not str(raw.get('error','')).strip(): raise ValueError('Failed observation requires a reason')
+        row['input_sha256']=digest(raw); observations.append(row); by_observation[row['id']]=row
+    manifest['video_requests']=requests; manifest['video_observations']=observations
+    validated_video_evidence(manifest)
+    return {'requests':len(requests),'successful_observations':sum(o['status']=='success' for o in observations)}
+
+def prepare_review_revision(manifest,revision,prior):
+    """Bind one merged correction to immutable baseline entries; no index drift."""
+    old=manifest.get('review_revision')
+    if old:
+        if old['input_sha256']==digest(revision):
+            if manifest.get('revision',1)!=old['base_revision']+1 or digest(prior) not in (old['base_daily_sha256'],digest(old['expected_daily'])): raise ValueError('Revision replay baseline changed')
+            return old,True
+        raise ValueError('One merged structural revision is allowed; prepare fresh review context')
+    if revision.get('reviewer')!='ROOT' or not isinstance(revision.get('id'),str) or not revision['id'].strip() or revision.get('base_revision')!=manifest.get('revision',1) or revision.get('base_daily_sha256')!=digest(prior): raise ValueError('Stale or unsourced review revision baseline')
+    candidate=copy.deepcopy(prior); targeted=set(); operations=revision.get('operations',[])
+    if not isinstance(operations,list) or not isinstance(revision.get('unresolved',[]),list) or any(not isinstance(i,dict) for i in revision.get('unresolved',[])): raise ValueError('Revision operations/unresolved issues must be lists of records')
+    if any(i.get('blocking') and not str(i.get('id','')).strip() for i in revision.get('unresolved',[])): raise ValueError('Blocking revision issues require stable IDs for final dispositions')
+    for op in operations:
+        category=op.get('category'); number=op.get('number')
+        if category not in ('events','interest_points') or type(number) is not int or number<0 or number>len(prior[category]): raise ValueError('Invalid revision target')
+        if number and (category,number) in targeted: raise ValueError('Duplicate revision target')
+        if number: targeted.add((category,number))
+        expected=digest(prior[category][number-1]) if number else None
+        if op.get('expected_sha256')!=expected: raise ValueError('Review target digest mismatch')
+        if not isinstance(op.get('replacements'),list): raise ValueError('Revision replacement list required')
+        for item in op['replacements']: Finding.model_validate(item)
+    for category in ('events','interest_points'):
+        replacements={o['number']:o['replacements'] for o in operations if o['category']==category and o['number']}
+        candidate[category]=[copy.deepcopy(item) for n,item in enumerate(prior[category],1) for item in replacements.get(n,[item])]
+        candidate[category].extend(copy.deepcopy(item) for o in operations if o['category']==category and o['number']==0 for item in o['replacements'])
+    for field in ('summary','summary_evidence_ids','visual_change_dispositions'):
+        if field in revision: candidate[field]=copy.deepcopy(revision[field])
+    if candidate.get('visual_changes')!=prior.get('visual_changes'): raise ValueError('Canonical visual changes are immutable')
+    if candidate==prior: raise ValueError('Structural review revision must change facts; use text correction fast path')
+    record={'id':revision['id'],'input_sha256':digest(revision),'base_revision':revision['base_revision'],'base_daily_sha256':digest(prior),'prior_daily':copy.deepcopy(prior),'revision_scope':copy.deepcopy(revision),'expected_daily':candidate,'status':'pending','unresolved':revision.get('unresolved',[])}
+    return record,False
+
+def validate_revision_result(daily,manifest):
+    record=manifest.get('review_revision')
+    if not record: return
+    expected=DailyResult.model_validate(record['expected_daily']).model_dump()
+    for field in ('visual_changes','visual_change_dispositions'):
+        if field not in record['expected_daily']:expected.pop(field,None)
+    if daily!=expected: raise ValueError('Corrective daily must preserve merged revision and all unchanged facts')
+
+def validate_change_dispositions(daily,manifest,evidence):
+    changes={(r['review_id'],digest(r['change'])):r for r in daily.get('visual_changes') or []}; seen=set()
+    for row in daily.get('visual_change_dispositions') or []:
+        key=(row.get('review_id'),row.get('change_sha256'))
+        if key not in changes or key in seen or row.get('status') not in ('superseded','retained') or not str(row.get('reason','')).strip(): raise ValueError('Invalid canonical visual change disposition')
+        ids=row.get('evidence_ids',[])
+        if not ids or not set(ids)<=evidence.keys(): raise ValueError('Visual change disposition requires valid evidence')
+        clip=changes[key]['change']['clip']
+        if row['status']=='superseded' and not any(evidence[eid].get('precision')=='video_interval' and 'video' in evidence[eid].get('modalities',[]) and evidence[eid]['start']<=clip['end'] and evidence[eid]['end']>=clip['start'] for eid in ids): raise ValueError('Canonical contradiction requires successful video observation')
+        if any(evidence[eid]['source_id']!=changes[key]['change']['clip']['source_id'] for eid in ids): raise ValueError('Visual change disposition source mismatch')
+        seen.add(key)
+
+def active_visual_changes(index):
+    superseded={(r['review_id'],r['change_sha256']) for r in index.get('visual_change_dispositions') or [] if r.get('status')=='superseded'}
+    return [r for r in index.get('visual_changes',[]) if (r['review_id'],digest(r['change'])) not in superseded]

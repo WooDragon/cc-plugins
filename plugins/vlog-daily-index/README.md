@@ -4,7 +4,7 @@
 
 ## 安装
 
-此仓库沿用现有 marketplace 布局。技能源码位于 [`skills/vlog-daily-index/`](./skills/vlog-daily-index/)，版本为 `0.5.2`。两个宿主并列支持。
+此仓库沿用现有 marketplace 布局。技能源码位于 [`skills/vlog-daily-index/`](./skills/vlog-daily-index/)，版本为 `0.6.0`。两个宿主并列支持。
 
 Codex：
 
@@ -46,6 +46,40 @@ python scripts/vlog_daily_index.py --help
 ```
 
 测试使用合成数据和 mock。未配置 FFmpeg/ffprobe 时，真实合成媒体测试会明确跳过；测试成功不能替代新主机上的工具、ASR 协议与硬件小样验证。相关方法见[发布检验](./skills/vlog-daily-index/references/release-verification.md)。
+
+## 0.6.0 旗舰复核与结构纠偏
+
+ROOT 先独立检查已有帧、转写和补看证据，再对照草稿查错漏、竞争解释及事件拆并。只有明确会改变检索结论的问题才按实际宿主能力读取最短相关原片；成功观察作为正式视频证据保存，图像/文本宿主及旧快照继续使用已有证据，不能虚构观看。
+
+结构修订绑定基线，合并回流一轮，随后完整重建地理结果、重新审查和一致发布；原动态记录保留审计，当前处置决定有效事实。无改判与纯文字修正保留快速路径。接口与降级见[旗舰复核](./skills/vlog-daily-index/references/flagship-review.md)，验证范围见[发布检验](./skills/vlog-daily-index/references/release-verification.md)。真实宿主视频输入与同素材对照仍需验证，进度由 [#315](https://github.com/WooDragon/cc-plugins/issues/315) 跟踪。
+
+在技能根目录，已有日级草稿和匹配地理结果后，先生成待审三成果；下列大写路径替换为本次实际文件。ROOT按[JSON接口](./skills/vlog-daily-index/references/flagship-review.md)填写请求、观察及修订，不手改manifest。未改判时跳过补证和日级回流，直接完成现有终审。
+
+```text
+python scripts/vlog_daily_index.py render --state STATE --daily CURRENT_DAILY_JSON
+python scripts/vlog_daily_index.py final-review-package --state STATE
+python scripts/vlog_daily_index.py attach-review-context --state STATE --context VIDEO_REQUEST_JSON
+```
+
+ROOT只在宿主实际支持时读取命令返回的`video_requests[].prepared_clip.path`（多个缺段见`parts`），已有`reused_evidence_ids`直接复用，按实际观看范围/模态填写观察；失败则记录原因并保留较窄结论。结构修订从复核包`revision_baseline`复制基线和原条目摘要，汇总后只应用一份：
+
+```text
+python scripts/vlog_daily_index.py attach-review-context --state STATE --context OBSERVATIONS_AND_REVISION_JSON
+python scripts/vlog_daily_index.py daily-package --state STATE
+```
+
+语义Agent按返回包的`expected_daily`写完整`CORRECTED_DAILY_JSON`，再以新包重建全部地理关联，不能复用旧地理结果：
+
+```text
+python scripts/vlog_daily_index.py geography-package --state STATE --daily CORRECTED_DAILY_JSON
+python scripts/vlog_daily_index.py import-geography --state STATE --result NEW_GEOGRAPHY_JSON
+python scripts/vlog_daily_index.py render --state STATE --daily CORRECTED_DAILY_JSON
+python scripts/vlog_daily_index.py final-review-package --state STATE
+python scripts/vlog_daily_index.py approve-final --state STATE --reviewer ROOT --reason REVIEW_SUMMARY --review-result ROOT_REVIEW_JSON
+python scripts/vlog_daily_index.py publish --state STATE
+```
+
+地理Agent填写新地理模板，ROOT填写新终审模板并消除blocking后才执行对应导入/批准。成功发布回读后再刷新查询缓存；新事实三成果使用schema 2，旧快照无需迁移。无实际视频能力时按帧/ASR降级，不能跳过既有硬门槛。
 
 ## 0.5.0 动态补采与镜头复看
 

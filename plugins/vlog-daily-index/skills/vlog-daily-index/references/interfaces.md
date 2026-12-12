@@ -61,6 +61,8 @@ vlog_daily_index.py continue-day --state LOCAL_STATE --gps GPS_JSON
 
 补抽候选`{source_id,start,end,reason}`。`supplement --list-requests`给出`request_id`（原请求字典稳定摘要）；ROOT用`decide-supplement --decision accept|reject --reviewer ROOT --reason ...`逐项记录。拒绝仅移除该pending并保留审计，采纳仍保留pending直至对应包全部验证；未决定不执行。首轮开始后不能采纳新的第二轮区间；首轮包仍可指出不确定性，保留复核说明而不递归自动补抽。reviewer字段是宿主侧约定和审计，不是身份认证系统。
 
+旗舰的最小补证、可选视频证据和绑定基线的一次结构修订见[旗舰复核](flagship-review.md)。`attach-review-context`保存正式证据与修订，`daily-package`导出回流材料；纯`finding_text_corrections`只改reason，不能表达拆并、时间或证据修正。
+
 `final-review-package`生成综合证据JSON/preview/模板；ROOT完成行程与实际、GPS路线/全部停留、时间地点、视觉/转写、主体地标、补采六维审查，逐问题写处置，有依据未知可作为限制。`approve-final --review-result FILE`要求ROOT结论、全维度覆盖、每问题disposition与blocking_remaining=0，绑定输入及三SHA256。`publish`复核完整覆盖/终态/组摘要/审查与未变依赖；证据或成果变化须定向重审，不新增用户确认。程序只检查记录和绑定，不替代语义审查或提供身份认证。
 
 日汇总JSON最小结构：`summary`、`summary_evidence_ids`、`events`、`interest_points`。finding结构与视觉包相同，clip可跨合法source。语义Agent（high）读取已校验记录与完整转写做语义合并；程序检查来源、时间、证据及原精确位置。未完成音频/核心视觉不生成日汇总；未决定补采候选可供后续专门地理分析，已采纳未完成补采不能当作最终完成。v0.1.1最终render还要求必需行程与专门地理阶段；缺阶段只保留state/status，不把不传daily的旧用法当完整报告。
