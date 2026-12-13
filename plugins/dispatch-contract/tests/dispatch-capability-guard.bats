@@ -737,9 +737,10 @@ teardown() {
     return 1
   }
   [[ "$repair_line" == *'subagent_type="Explore"'* &&
-     "$repair_line" == *'model="sonnet"'* &&
+     "$repair_line" == *'model="haiku"'* &&
+     "$repair_line" != *'model="sonnet"'* &&
      "$repair_line" == *'run_in_background=false'* ]] || {
-    echo "Expected A's own repair line to carry Explore, sonnet, and false, got: $repair_line"
+    echo "Expected A's own repair line to carry Explore, haiku only, and false, got: $repair_line"
     return 1
   }
   [[ "$repair_line" != *'subagent_type="general-purpose"'* ]] || {

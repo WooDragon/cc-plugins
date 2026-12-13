@@ -331,7 +331,7 @@ stderr message before a single trailing `exit 2`:
   (or absolute negation) sent to a full-privilege agent, provided the same
   prompt carries no write intent either — Explore's Edit/Write/NotebookEdit
   are physically disabled and would catch the same scope even if the
-  declaration were wrong. Fix: redispatch to `Explore`.
+  declaration were wrong. Fix: redispatch to `Explore` with `model: haiku` (Explore returns facts; the dispatcher draws the conclusions).
 - **Judgment B** (new): `NEEDS_CAP && subagent_type ∈ {explore, plan}` →
   block. The task needs write/exec capability, but Explore/Plan have
   Edit/Write/NotebookEdit disabled and Bash limited to a read-only whitelist

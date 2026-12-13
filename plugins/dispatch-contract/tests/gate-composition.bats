@@ -467,13 +467,14 @@ teardown() {
       return 1
     }
     [[ "$repair_line" == *'subagent_type="Explore"'* &&
-       "$repair_line" == *'model="sonnet"'* &&
+       "$repair_line" == *'model="haiku"'* &&
+       "$repair_line" != *'model="sonnet"'* &&
        "$repair_line" == *'run_in_background=false'* ]] || {
       echo "Expected A repair fields on one line for $tool, got: $repair_line"
       return 1
     }
 
-    corrected=$(mk_composed_payload "$tool" "false" "omit" "Explore" "$cwd" "$prompt" "$desc" "sonnet")
+    corrected=$(mk_composed_payload "$tool" "false" "omit" "Explore" "$cwd" "$prompt" "$desc" "haiku")
     [[ "$(jq -e '.tool_input.run_in_background == false' <<< "$corrected")" == "true" ]]
     jq -n --argjson original "$payload" --argjson corrected "$corrected" '
       (($original | del(.tool_input.subagent_type, .tool_input.model, .tool_input.run_in_background)) ==
