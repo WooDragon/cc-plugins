@@ -262,6 +262,20 @@ PY
   assert_contains "$text" "仍受当前交付边界约束" "确定性动作绕过交付边界"
 }
 
+@test "Explore 模型档位只用 haiku 且判据锚定执行者" {
+  local text
+  text="$(read_contract_text skills/subagent-dispatch/references/offload-scenarios.md '## Explore 模型档位')"
+  assert_contains "$text" 'Explore 只用 `model="haiku"`' "Explore 档位不唯一"
+  assert_contains "$text" "主 session 据产出做决策不构成升档理由" "消费端判据可触发升档"
+  assert_contains "$text" "也不按任务措辞" "措辞可触发升档"
+  assert_contains "$text" "执行者须做取舍的只读工作不派 Explore" "结论类工作仍可派 Explore"
+  assert_contains "$text" "very thorough 不构成升档理由" "任务级别可触发升档"
+  assert_contains "$text" "Explore 返回位置与原文摘录，不返回摘要结论" "Explore 可产结论"
+  assert_contains "$text" "由主 session 决定每一跳" "无锚点检索被机械卸载"
+  assert_contains "$text" "不得把 Explore 的「未找到」当作不存在的证据" "未找到被当作不存在"
+  assert_not_contains "$text" 'model="sonnet"' "残留 sonnet 出口"
+}
+
 @test "技能摘要加载交付边界且named回传不改投main" {
   local skill text
   skill="$(read_contract_text skills/subagent-dispatch/SKILL.md)"
