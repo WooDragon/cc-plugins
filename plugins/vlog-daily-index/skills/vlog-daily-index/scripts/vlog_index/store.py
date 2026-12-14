@@ -49,7 +49,7 @@ def publication_snapshot(directory):
     transcript,index=[json.loads(value.decode('utf-8-sig')) for value in raw[:2]]
     md=marker.decode('utf-8-sig'); hashes={name:hashlib.sha256(value).hexdigest() for name,value in zip(PUBLICATION_NAMES,raw)}
     for value in (transcript,index):
-        if not isinstance(value,dict) or value.get('generator')!='vlog-daily-index' or value.get('schema_version')!='1':
+        if not isinstance(value,dict) or value.get('generator')!='vlog-daily-index' or value.get('schema_version') not in ('1','2'):
             raise ValueError('unsupported publication generator/schema')
         revision=value.get('revision',1)
         if type(revision) is not int or not 1<=revision<=2147483647:
@@ -58,11 +58,61 @@ def publication_snapshot(directory):
         raise ValueError('publication run identities mismatch')
     if transcript.get('revision',1)!=index.get('revision',1) or ('revision' in index and f'revision:{index["revision"]}' not in md):
         raise ValueError('publication revisions mismatch')
+    if transcript.get('schema_version')!=index.get('schema_version'): raise ValueError('publication schema mismatch')
     for key in ('itinerary_sha256','geography_sha256'):
         if transcript.get(key)!=index.get(key): raise ValueError('publication context digests mismatch')
     if index.get('transcript_sha256')!=hashes[PUBLICATION_NAMES[0]] or hashes[PUBLICATION_NAMES[1]] not in md:
         raise ValueError('publication dependency hashes mismatch')
+    if index.get('schema_version')=='1' and (index.get('video_observations') or index.get('review_revision')): raise ValueError('Video facts require publication schema 2')
+    published_video_evidence(index,transcript)
     return {'index':index,'transcript':transcript,'hashes':hashes,'digest':digest(hashes)}
+
+
+def published_video_evidence(index,transcript=None):
+    """Validate new evidence without analysis/host dependencies for read-only clients."""
+    import math
+    sources={s['id']:s for s in index.get('sources',[])}
+    requests={r['id']:r for r in index.get('video_requests',[])}; evidence={}
+    for row in index.get('video_observations',[]):
+        if row.get('status')!='success': continue
+        source=sources.get(row.get('source_id')); request=requests.get(row.get('request_id'))
+        if not source or not request or request.get('source_id')!=source['id'] or row.get('id') in evidence or not isinstance(row.get('id'),str) or not row['id'].strip(): raise ValueError('Invalid published video identity/source/request')
+        a,b=row.get('start'),row.get('end'); duration=source.get('duration')
+        if any(type(v) not in (int,float) or not math.isfinite(v) for v in (a,b,duration)) or not 0<=a<b<=duration or not request['start']<=a<b<=request['end']: raise ValueError('Invalid published actual video coverage')
+        if row.get('reviewer')!='ROOT' or row.get('precision')!='video_interval' or not str(row.get('description','')).strip() or not row.get('modalities') or not set(row['modalities'])<= {'video','audio'}: raise ValueError('Missing published actual observation provenance')
+        if row.get('source_fingerprint')!={k:source.get(k) for k in ('id','size','mtime_ns')}: raise ValueError('Published video fingerprint mismatch')
+        from .media import observed_source_range
+        if observed_source_range(row.get('observed_range',{}),request,source)!=(a,b): raise ValueError('Published video clock mismatch')
+        if 'audio' in row['modalities'] and source.get('audio') is not True: raise ValueError('Published observation claims unavailable audio')
+        evidence[row['id']]=row
+    frame_ids={f['id'] for f in index.get('evidence_frames',[])}
+    if frame_ids & evidence.keys(): raise ValueError('Published video/frame identity collision')
+    speech={r['id']:r for entry in (transcript or {}).get('sources',{}).values() for r in entry.get('segments',[])}
+    frames={f['id']:f for f in index.get('evidence_frames',[])}
+    available={**frames,**speech,**evidence}
+    if index.get('schema_version')=='2' and not set(index.get('summary_evidence_ids',[]))<=available.keys(): raise ValueError('Published summary cites unknown evidence')
+    for finding in index.get('events',[])+index.get('interest_points',[]):
+        for clip in finding.get('clips',[]):
+            ids=clip.get('evidence_ids',[]); videos=[evidence[e] for e in ids if e in evidence]
+            if index.get('schema_version')=='2' and (not ids or any(e not in available or available[e]['source_id']!=clip['source_id'] for e in ids)): raise ValueError('Published finding cites unknown/cross-source evidence')
+            if videos and clip.get('precision')!='video_interval' and not any(e in frame_ids for e in ids): raise ValueError('Published video cannot masquerade as frame evidence')
+            if clip.get('precision')=='video_interval':
+                if not videos or not any('video' in e['modalities'] and e['source_id']==clip['source_id'] and e['start']<=clip['start']<clip['end']<=e['end'] for e in videos): raise ValueError('Published video fact lacks actual visual coverage')
+            if any(e['source_id']!=clip['source_id'] or e['start']>clip['start'] or e['end']<clip['end'] for e in videos): raise ValueError('Published video fact exceeds observation')
+    changes={(r['review_id'],digest(r['change'])):r for r in index.get('visual_changes',[])}; seen=set()
+    for row in index.get('visual_change_dispositions') or []:
+        key=(row.get('review_id'),row.get('change_sha256')); ids=row.get('evidence_ids',[])
+        if key not in changes or key in seen or row.get('status') not in ('superseded','retained') or not str(row.get('reason','')).strip() or not ids: raise ValueError('Invalid published visual disposition')
+        change_clip=changes[key]['change']['clip']
+        if row['status']=='superseded' and not any(e in evidence and 'video' in evidence[e]['modalities'] and evidence[e]['start']<=change_clip['end'] and evidence[e]['end']>=change_clip['start'] for e in ids): raise ValueError('Published contradiction lacks video evidence')
+        if any(e not in evidence and e not in frame_ids for e in ids): raise ValueError('Published disposition cites unknown evidence')
+        if any(e in evidence and evidence[e]['source_id']!=changes[key]['change']['clip']['source_id'] for e in ids): raise ValueError('Published disposition source mismatch')
+        seen.add(key)
+    return evidence
+
+def current_visual_changes(index):
+    superseded={(r['review_id'],r['change_sha256']) for r in index.get('visual_change_dispositions') or [] if r.get('status')=='superseded'}
+    return [r for r in index.get('visual_changes',[]) if (r['review_id'],digest(r['change'])) not in superseded]
 
 class State:
     def __init__(self, root):
@@ -223,6 +273,7 @@ def _naming_rebind(manifest,plan):
     m.setdefault('path_rebindings',[]).append({'plan_id':plan['plan_id'],'old_root':str(old),'current_root':str(new),'identity_policy':'Existing IDs, packages and cached evidence preserved; paths in old evidence are historical.'})
     history={key:m.pop(key) for key in ('publication','root_final_review','final_review_package','final') if key in m}
     if history: m.setdefault('naming_publication_history',[]).append(history)
+    if m.get('review_revision'): m.setdefault('review_revision_history',[]).append(m.pop('review_revision'))
     m['published_verified']=False; m['revision']=m.get('revision',1)+1; m['status']='renamed_needs_render'
     return m
 

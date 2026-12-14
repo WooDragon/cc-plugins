@@ -6,10 +6,11 @@
 
 完整plugin仓库必须通过agent正文纪律检查；只有带对应source-skill-zip清单的独立Skill发行才明确跳过两项plugin-level agents检查，发行也不包含另一个DIT插件的集成工具，不能把这些skip当作已运行。
 
-先按[安装说明](setup.md)准备Python与FFmpeg。测试使用临时合成媒体、合成FIT和HTTP mock，不连接部署者的ASR、地图或NAS；真实FFmpeg测试需要显式设置工具路径，缺失时的skip不能报告为通过。
+先按[安装说明](setup.md)准备Python与FFmpeg。测试使用临时合成媒体、合成FIT和HTTP mock，不连接部署者的ASR、地图或NAS；真实FFmpeg测试需要先把`VLOG_TEST_FFMPEG`与`VLOG_TEST_FFPROBE`设为实际工具路径，缺失时的skip不能报告为通过。
 
 ```text
 python -m unittest discover -s tests -v
+python scripts/vlog_daily_index.py --help
 python tools/build_release.py --output LOCAL_DIST
 python tools/verify_release.py --archive SKILL_ZIP --output LOCAL_VERIFICATION --ffmpeg FFMPEG --ffprobe FFPROBE
 ```
@@ -39,3 +40,15 @@ python tools/verify_release.py --archive SKILL_ZIP --output LOCAL_VERIFICATION -
 0.5.1新增无帧率源显式失败（probe不再回退25 fps）、全源不可读时init的响亮失败（消息列出每个源的错误），以及paused_error状态下非status动作先打印结果再以退出码2结束的合成测试；status仍只报告并退出0，旧版本其余行为保留。三项均由合成测试覆盖。测试不连接真实媒体、NAS或ASR。status只报告，vision-queue与vision-work提前返回，三者均不受退出码2影响。空源目录init显式失败、零时长源probe失败，均由合成测试覆盖。
 
 0.5.2支持明确的 `--no-asr` 静音素材模式：仅当所有已选源均由 ffprobe 确认无音轨时，才跳过 ASR 服务和协议；有音轨、不可读源或后续变为有音轨均停止。该模式下 audio 和 ASR JSON 入口不可用，渲染写入 `not_applicable_no_audio` 而非伪造服务状态。合成测试覆盖 init、继续处理和渲染均不构造 ASR client。
+
+## 0.6.0验收边界
+
+本版增加可选视频观察、基线绑定结构修订及当前动态处置；旧快照无需补字段，旧precision语义保持。测试/构建通过只能证明所运行的离线合同，不能证明目标宿主能够读取视频或音频，也不证明模型实际观看了请求全段。
+
+回归应覆盖合法/悬空/失败视频证据、模态与源归属、片段偏移、VFR、非零首PTS、部分观察及越界；结构增删拆并、基线过期、幂等重放、未改事实保留、旧审批失效、完整地理重建、canonical动态不可覆盖及半组拒收。现有图像/文本路径、旧快照和ASR-only精度仍须通过；媒体测试skip不计通过。独立发行缺少另一个DIT插件的集成工具及两项plugin-level纪律检查，完整仓库中须另外执行对应检查。
+
+真实宿主与同素材对照尚待实测，由[#315](https://github.com/WooDragon/cc-plugins/issues/315)记录进度。冻结相同初筛、ASR与草稿，对照原版、增强复核仅帧、增强复核含视频；宿主能力差异用离线夹具模拟，不增加产品开关。至少准备时序歧义、短事件遗漏、事件拆并、静态足够、原片不可用五类，并由人工先确认事实与应有搜索结果。无视频能力的图像/文本宿主另验降级。
+
+检查误判、短事件召回、边界误差、搜索命中/误命中及无依据事实；每源小时记录增量读取次数、视频秒数、耗时与可取得费用，费用不可得写未知，不能用耗时替代。旧快照全部兼容、无依据视频事实为零、状态/发布一致性全部通过是硬门槛；静态证据足够不新增视频读取，整体检索质量不倒退。未取得真实素材或目标宿主前，不报告这些质量和成本指标已验证。
+
+灰度候选保存在隔离输出，旧正式成果只读。通过后再走现有审批发布路径；历史快照不批量补看。回滚需同时恢复旧程序和最后一套旧合同正式成果，隔离新版候选及查询缓存，不能用旧验证器批准视频新事实。

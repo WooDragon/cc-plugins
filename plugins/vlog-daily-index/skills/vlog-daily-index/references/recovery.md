@@ -16,6 +16,8 @@
 | 补采候选 | ROOT按每个具体区间审查较强错漏证据，记录采纳或拒绝及原因；未决定不能直接执行。已采纳的包全部校验后才解除pending。 |
 | 日汇总引用失败 | 语义Agent修正所列源/证据/时码；不可只删除校验或把其他源转写归入当前源。ROOT语义审阅后再render。 |
 | ROOT发现实质错漏/矛盾 | 记录具体问题、证据、blocking状态及处置；用现有证据纠正或由ROOT决定局部补采，只回算受影响依赖。问题处置后重新审查绑定；有依据未知可保留，不能用格式通过绕过未决冲突。 |
+| 视频补证失败或范围不可核实 | 保留失败原因，使用已有合法证据与较窄结论，不登记成功视频证据、不静默换模型；不能以请求范围代替实际观察。见[旗舰复核](flagship-review.md)。 |
+| 结构修订过期或中断 | 核对原revision、daily摘要和目标旧条目摘要；过期则重新准备复核上下文，不能覆盖后来结果。同基线同修订复用成功观察/记录；只回流一轮daily，完整重建geography后重新render/终审/发布，不重跑成功初筛或ASR。 |
 | 已完成后补充GPS/确认随行 | 用`gps-review-package`仅重关联既有帧与可信时钟/轨迹，不重抽/重看/重转写。语义Agent定向更新并重算受影响geography，render后生成final-review-package，由ROOT再审后approve-final/publish；旧发布版本本地备份，新版须重新回读。 |
 | 提示版本升级后的既有run | `prompt_version`变化不自动重建已成功包：帧集未变时`packages`直接跳过旧包；需更新时显式`packages --refresh`，它会重排该源包并使下游geography/终审批准失效。block模式按`(source_id, block_index)`去重，升级后新块带新版本、旧块保留原版本，属预期混用，不重派已完成块。 |
 | 重跑geography-package | 重跑后`package_id`变化，旧`geography.result.json`会被判stale，须用新包重跑地理阶段再`import-geography`；不手改state或复用旧结果。 |

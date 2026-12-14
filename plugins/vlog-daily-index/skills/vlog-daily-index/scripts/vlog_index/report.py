@@ -36,7 +36,7 @@ def render(manifest,results,output_dir,daily=None):
     cov=coverage(manifest)
     if cov['readable_complete'] and (daily is not None or not manifest['sources']): status='terminal_with_gaps' if cov['failed_sources'] else 'complete'
     else: status='partial'
-    common={'generator':TOOL,'schema_version':'1','run_id':manifest['run_id'],'revision':manifest.get('revision',1),'status':status,'itinerary_sha256':manifest['itinerary']['sha256'],'geography_sha256':geography['sha256']}
+    common={'generator':TOOL,'schema_version':'2' if manifest.get('video_observations') or manifest.get('review_revision') else '1','run_id':manifest['run_id'],'revision':manifest.get('revision',1),'status':status,'itinerary_sha256':manifest['itinerary']['sha256'],'geography_sha256':geography['sha256']}
     transcript={**common,'model':manifest['config']['asr_model'],'service_state':manifest.get('asr_service_state'),'sources':manifest.get('transcription',{})}
     dump(output/NAMES[0],transcript)
     events=copy.deepcopy(daily['events']) if daily else [e for r in results for e in r['events']]
@@ -49,8 +49,12 @@ def render(manifest,results,output_dir,daily=None):
     index={**common,'archival_date':manifest['config'].get('date'),'timezone':manifest['config'].get('timezone','Asia/Shanghai'),'coverage':cov,'events':events,'interest_points':poi,'sources':manifest['sources'],'gps':manifest.get('gps'),'hardware':manifest.get('hardware'),'versions':manifest.get('versions',{}),'config':manifest['config'],'transcript_sha256':file_hash(output/NAMES[0]),'limitations':['10秒均匀粗扫不代表逐帧观看，可能漏掉采样间短暂事件。','未提供行程；不凭画面猜具体山名。','拍摄时间或播放速度未验证的素材只提供文件内定位；位置表示拍摄者而非远处景物。']}
     dump(output/NAMES[1],index)
     index['source_failures']=cov['failed_sources']; index['sampling_adjustments']=manifest.get('plan_adjustments',[])
-    index['evidence_frames']=[{k:f.get(k) for k in ('id','source_id','planned_time','time','pts','precision')} for f in manifest.get('frames',[])+manifest.get('supplemental_frames',[])]
+    index['evidence_frames']=[{**{k:f.get(k) for k in ('id','source_id','planned_time','time','pts','precision')},**({'planned_times':f['planned_times']} if 'planned_times' in f else {})} for f in manifest.get('frames',[])+manifest.get('supplemental_frames',[])]
     index['visual_changes']=(daily or {}).get('visual_changes') or []
+    index['visual_change_dispositions']=(daily or {}).get('visual_change_dispositions') or []
+    index['video_requests']=manifest.get('video_requests',[])
+    index['video_observations']=manifest.get('video_observations',[])
+    index['review_revision']=manifest.get('review_revision')
     index['visual_review_coverage']={'reviewed_packages':sorted(manifest.get('shot_records',{})),'missing_means':'not_assessed'}
     index['validated_records']=results
     index['validated_records_note']='原始视觉候选审计记录：仅表示覆盖和引用已校验，语义可能经ROOT纠正；最终事件、兴趣点与日摘要以语义Agent日包及ROOT复核决定为准。'
@@ -73,7 +77,7 @@ def render(manifest,results,output_dir,daily=None):
         lines += ['','## 日摘要','']+[''.join(sentences[n:n+2])+'\n' for n in range(0,len(sentences),2)]
     if status=='terminal_with_gaps': lines += ['',f'可读素材处理完成；{len(cov["failed_sources"])}项源损坏未覆盖。该结果不代表全部{cov["sources"]}个来源均已观看。','']
     levels={'high':'高','medium':'中','low':'低'}
-    precision_labels={'sampled_frames':'采样画面','chunk':'约30秒转写片段','service_segment':'服务端转写片段','decoded_frame_pts':'实际解码帧'}
+    precision_labels={'sampled_frames':'采样画面','chunk':'约30秒转写片段','service_segment':'服务端转写片段','decoded_frame_pts':'实际解码帧','video_interval':'实际视频观察区间（非精确事件边界）'}
     def timecode(seconds):
         whole,millis=divmod(round(seconds*1000),1000); hours,rest=divmod(whole,3600); minutes,secs=divmod(rest,60)
         return f'{hours:02}:{minutes:02}:{secs:02}'+(f'.{millis:03}'.rstrip('0') if millis else '')
@@ -117,11 +121,11 @@ def render(manifest,results,output_dir,daily=None):
     lines+=['','## 事件','']+(list(findings(events,'event')) or ['尚无通过校验的事件。'])
     lines+=['','## 兴趣点']+(list(findings(poi,'interest_point')) or ['尚无通过校验的兴趣点。'])
     lines+=['','## 镜头变化与待回看区间','']
-    for entry in index['visual_changes']:
+    for entry in analysis.active_visual_changes(index):
         change=entry['change'];clip=change['clip'];source=next(s for s in manifest['sources'] if s['id']==clip['source_id'])
         label='可见变化' if change['claim_type']=='visible_change' else '相机运动推断（非确定事实）'
         lines.append(f'- [{label}] `{source["relative_path"]}` {timecode(clip["start"])}–{timecode(clip["end"])}：{change["description"]}；限制：'+ '；'.join(change['limits'])+'；采样画面，需播放原片确认，不是精确剪点。')
-    if not index['visual_changes']:lines.append('未收录动态变化；缺少复看记录的来源表示未评估，不代表无运动。')
+    if not analysis.active_visual_changes(index):lines.append('未收录动态变化；缺少复看记录的来源表示未评估，不代表无运动。')
     lines+=['','## 缺失与限制']+[f'- {s}' for s in index['limitations']]
     lines+=[f'- 未完成图片包：{len(cov["pending_packages"])}；未完成音频来源：{len(cov["pending_audio_sources"])}；失败来源：{len(cov["failed_sources"])}。']
     for fail in cov['failed_sources']:
@@ -165,6 +169,7 @@ def approve_final(manifest,output_dir,reviewer,reason,review_result=None):
     return record
 
 def publish(manifest,output_dir,target):
+    manifest['published_verified']=False
     output=Path(output_dir); target=Path(target); index=validate_group(output); cov=coverage(manifest)
     daily=index.get('analysis_daily') or {**{k:index[k] for k in ('summary_evidence_ids','events','interest_points')},'summary':index.get('analysis_summary',index['daily_summary'])}
     geography=analysis.require_geography(manifest,daily)
@@ -187,6 +192,17 @@ def publish(manifest,output_dir,target):
             if name.endswith('.json'):
                 if read(dest).get('generator')!=TOOL: raise ValueError('Unknown existing output conflict: '+name)
             elif f'generator:{TOOL};' not in dest.read_text(encoding='utf-8'): raise ValueError('Unknown existing output conflict: '+name)
+    recovery=Path(manifest['state_dir'])/'publication-recovery'/digest({n:file_hash(output/n) for n in NAMES})
+    recovery.mkdir(parents=True,exist_ok=True)
+    if not (recovery/'journal.json').exists():
+        previous=None
+        if all((target/n).is_file() for n in NAMES):
+            previous=publication_snapshot(target)
+            for name in NAMES: shutil.copyfile(target/name,recovery/name)
+        dump(recovery/'journal.json',{'run_id':manifest['run_id'],'revision':manifest.get('revision',1),'new_hashes':{n:file_hash(output/n) for n in NAMES},'old_hashes':previous['hashes'] if previous else None,'status':'prepared'})
+    manifest['publication_recovery']=str(recovery)
+    # Persist failure state before any external replacement, including process interruption.
+    dump(Path(manifest['state_dir'])/'manifest.json',manifest)
     for name in NAMES: # Markdown is the commit marker and is replaced last.
         dest=target/name; temporary=target/('.'+name+'.'+manifest['run_id']+'.tmp')
         shutil.copyfile(output/name,temporary)
@@ -194,6 +210,7 @@ def publish(manifest,output_dir,target):
         os.replace(temporary,dest)
         if file_hash(dest)!=file_hash(output/name): raise IOError('NAS readback hash mismatch')
     validate_group(target)
+    journal=read(recovery/'journal.json'); journal['status']='verified'; dump(recovery/'journal.json',journal)
     manifest['published_verified']=True
     manifest['publication']={'target':str(target),'hashes':{n:file_hash(target/n) for n in NAMES},'at':dt.datetime.now(dt.timezone.utc).isoformat()}
     return manifest['publication']

@@ -4,6 +4,7 @@ import io
 import contextlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -63,7 +64,46 @@ def plan_for(values):
     return next(path for path in plans if not any(token in path.name for token in ('review', 'journal')))
 
 
+class WindowsRenameContract:
+    """Test-only OS facade; actual files/transactions still use the host OS.
+
+    POSIX rename may overwrite an empty destination directory. Model Windows'
+    refusal here to exercise recovery on POSIX, without enabling real migration
+    there or claiming this is a native Windows filesystem integration test.
+    """
+    name = 'nt'
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    def rename(self, source, destination):
+        if os.path.lexists(destination):
+            raise FileExistsError(destination)
+        return os.rename(source, destination)
+
+
 class Naming(unittest.TestCase):
+    def setUp(self):
+        self.native_apply = store.naming_apply
+        if os.name != 'nt':
+            def apply_with_windows_rename_contract(*args, **kwargs):
+                with patch.object(store, 'os', WindowsRenameContract()):
+                    return self.native_apply(*args, **kwargs)
+            replacement = patch.object(store, 'naming_apply', apply_with_windows_rename_contract)
+            replacement.start(); self.addCleanup(replacement.stop)
+
+    def test_native_nonwindows_apply_stays_blocked_without_moving_source(self):
+        if os.name == 'nt':
+            self.assertIs(store.os, os)
+            return
+        with tempfile.TemporaryDirectory() as td:
+            values = fixture(Path(td)); old = values[5]; index = values[3]
+            plan = plan_for(values); store.naming_review(plan, 'ROOT', 'Reviewed synthetic plan')
+            original = index.read_bytes()
+            with self.assertRaisesRegex(ValueError, 'Windows only'):
+                self.native_apply(plan)
+            self.assertTrue(old.is_dir()); self.assertEqual(index.read_bytes(), original)
+
     def test_dry_run_keeps_fixed_region_and_does_not_touch_library(self):
         with tempfile.TemporaryDirectory() as td:
             values = fixture(Path(td)); m, config, library, index, state, old, _ = values

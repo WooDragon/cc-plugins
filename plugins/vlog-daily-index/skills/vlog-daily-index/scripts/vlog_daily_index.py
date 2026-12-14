@@ -13,7 +13,11 @@ HOST_MODEL_ROLES={
     'claude-code':{'vision':'vlog-daily-index:vlog-vision','semantic':'vlog-daily-index:vlog-semantic','geography':'vlog-daily-index:vlog-geography','semantic_reasoning_effort':'high','final_review':'ROOT','supplement_decision':'ROOT'}}
 
 def save(m): dump(Path(m['state_dir'])/'manifest.json',m)
-def load(args): return read(Path(args.state)/'manifest.json')
+def load(args):
+    state=Path(args.state).resolve(); m=read(state/'manifest.json')
+    if Path(m['state_dir']).resolve()!=state:
+        raise ValueError('State path differs from manifest state_dir; do not resume an unrelocated state copy')
+    return m
 def vision_role(m): return (m.get('config',{}).get('model_roles') or {}).get('vision')
 
 def extraction_options(m,frame=None):
@@ -67,7 +71,25 @@ def selected_sources(m,args):
 def no_asr_mode(m,args=None):
     if not m['config'].get('asr_disabled'): return False
     sources=m.get('sources',[])
-    if not m['config'].get('no_asr_probe_complete') or not sources or any(source.get('status')!='ready' or source.get('audio') is not False for source in sources):
+    if not sources or any(source.get('status')!='ready' or source.get('audio') is not False for source in sources):
+        raise ValueError('--no-asr requires complete probing and every source to be readable and ffprobe-confirmed without audio')
+    if 'no_asr_probe_complete' not in m['config']:
+        # Old silent runs predate the completion marker. Recheck only registered
+        # sources; preserve their evidence identities and never restart media/ASR.
+        root=Path(m['config']['source_root']).resolve()
+        if len({source['id'] for source in sources})!=len(sources):
+            raise ValueError('--no-asr legacy verification requires unique source identities')
+        for source in sources:
+            path=Path(source['path']).resolve()
+            if path==root or not path.is_relative_to(root) or not media.unchanged(source):
+                raise ValueError('--no-asr legacy verification failed: source changed or escaped registered root')
+            probed=media.probe(Path(source['path']),m['config']['ffprobe'],Path(m['config']['source_root']))
+            if probed.get('id')!=source['id'] or probed.get('status')!='ready' or probed.get('audio') is not False:
+                raise ValueError('--no-asr legacy verification failed: source changed, unreadable or has audio')
+        if any(not media.unchanged(source) for source in sources):
+            raise ValueError('--no-asr legacy verification failed: source changed during probing')
+        m['config']['no_asr_probe_complete']=True
+    if m['config'].get('no_asr_probe_complete') is not True:
         raise ValueError('--no-asr requires complete probing and every source to be readable and ffprobe-confirmed without audio')
     return True
 
@@ -271,7 +293,11 @@ def import_results(args,manifest=None):
             if p['status']=='invalid' and not getattr(args,'refresh',False): continue
             if (p['status']=='success' and not getattr(args,'refresh',False)) or not Path(p['result_path']).exists(): continue
             try:
-                result=analysis.validate_result(read(p['path']),read(p['result_path']))
+                payload=read(p['path'])
+                if payload.get('review_request'):
+                    from vlog_index.review_frames import check_package
+                    check_package(m,p,payload)
+                result=analysis.validate_result(payload,read(p['result_path']))
                 state.put(p['id'],'analysis','success',result); p['status']='success'; imported.append(p['id'])
                 if not p.get('supplemental'):
                     for req in result['supplemental_requests']:
@@ -279,6 +305,7 @@ def import_results(args,manifest=None):
                         rejected=m.get('supplemental_decisions',{}).get(request_id,{}).get('decision')=='reject'
                         if not rejected and not any(digest(r)==request_id for r in m.setdefault('supplemental_pending',[])): m['supplemental_pending'].append(candidate)
                 dump(Path(m['state_dir'])/'analysis'/(p['id']+'.json'),result)
+                if payload.get('review_request'):p['review_result_sha256']=store.file_hash(p['result_path'])
                 if p['result_path'] not in m['temporary_artifacts']: m['temporary_artifacts'].append(p['result_path'])
             except Exception as e:
                 p['status']='invalid'; p['error']=str(e); p['invalid_result_sha256']=store.file_hash(p['result_path'])
@@ -701,6 +728,9 @@ def daily_package(args):
         source_context.append(item)
     analysed={f for p in active for f in p['core_frame_ids']}
     payload={'run_id':m['run_id'],'stage':'readable_material_complete_awaiting_daily','archival_date':m['config']['date'],'timezone':m['config']['timezone'],'coverage':cov,'sources':source_context,'frames':[{k:f.get(k) for k in ('id','source_id','time','pts','precision')} for f in m['frames']+m.get('supplemental_frames',[]) if f['id'] in analysed],'validated_records':results,'visual_changes':daily_changes(m),'visual_review_coverage':{'reviewed_packages':sorted(m.get('shot_records',{})),'missing_means':'not_assessed'},'transcriptions':m['transcription'],'gps_context':m.get('gps'),'root_review_decisions':m.get('root_review_decisions',[]),'sampling_adjustments':m.get('plan_adjustments',[]),'result_schema':analysis.DailyResult.model_json_schema(),'instructions':'同时显式返回visual_changes（无变化也返回[]），visual_changes逐条原样引用所给review_id已接受的canonical事实，不改写其描述、方向、亮暗、时间或证据，叙事概括只写summary，保留visible_change与camera_motion_inference，不把运镜自动变成事件或地理finding。仅依据已校验观察/原始转写做日摘要与跨文件语义合并；保留每个source片段及证据ID，不改原话，不猜山名/景物坐标，不把ASR文字当音频事件检测。跨来源画面相似不证明同一事件；语音回述不是现场正在发生的事实，chunk区间不当精确剪辑点或词时码。遵守本包有证据的root_review_decisions，不继承其他运行结论。时间仅按usable_mapping源的UTC+文件内秒换算，其余标未核实。源损坏独立保留，不宣称全部来源均已覆盖。'}
+    if m.get('review_revision'):
+        record=m['review_revision']; payload.update(prior_daily=record['prior_daily'],revision_scope=record['revision_scope'],expected_daily=record['expected_daily'],video_observations=m.get('video_observations',[]),revision=m.get('revision',1))
+        payload['instructions']+=' 本次仅应用一份合并修订：按expected_daily输出完整纠偏草稿，保留prior_daily中未涉及事实，不重跑初筛，不覆盖canonical visual_changes。'
     payload['package_id']=digest(payload)[:24]
     path=Path(m['temp_dir'])/'daily.package.json'; result_path=Path(m['temp_dir'])/'daily.result.json'; payload['result_path']=str(result_path)
     dump(path,payload); m['temporary_artifacts'] += list(map(str,(path,result_path))); m['status']='awaiting_daily'; m['daily_package']={'id':payload['package_id'],'path':str(path),'result_path':str(result_path)}; save(m)
@@ -758,6 +788,8 @@ def gps_review_package(args):
         for name in report.NAMES: shutil.copy2(state/'final'/name,rollback/name)
         shutil.copy2(state/'daily.validated.json',rollback/'daily.validated.json')
         m.setdefault('publication_history',[]).append({**m['publication'],'revision':m.get('revision',1),'rollback_directory':str(rollback)})
+    if m.get('review_revision'):
+        m.setdefault('review_revision_history',[]).append(m.pop('review_revision'))
     m.update(revision=revision,gps_association=association,published_verified=False,status='awaiting_gps_review')
     m['gps']={'path':args.gps,'quality':data['quality'],'stops':data.get('stops',[]),'gaps':data.get('gaps',[]),'companion_confirmed':True,'confirmation_evidence':args.reason}
     active=[p for p in m['packages'] if p['status']=='success']; results=[read(state/'analysis'/(p['id']+'.json')) for p in active]
@@ -840,6 +872,9 @@ def import_geography(args):
 def review_frames(args):
     m=load(args)
     if args.reviewer!='ROOT' or not args.reason.strip(): raise ValueError('Targeted review retrieval requires a ROOT decision and reason')
+    if getattr(args,'request',None):
+        from vlog_index.review_frames import prepare as prepare_frames
+        result=prepare_frames(m,read(args.request),args.reviewer,args.reason,extraction_options(m));save(m);return result
     known={f['id']:f for f in m['frames']+m.get('supplemental_frames',[])}; sources={s['id']:s for s in m['sources']}; result=[]
     for frame_id in args.frame_id:
         if frame_id not in known: raise ValueError('Unknown existing frame id: '+frame_id)
@@ -931,19 +966,61 @@ def adopt_json_sample(args):
     return {'adopted':key,'asr_requests':0}
 
 def attach_review_context(args):
-    m=load(args); context=read(args.context)
-    if not isinstance(context,dict) or not isinstance(context.get('public_notes',[]),list): raise ValueError('Review context must be sourced JSON with public_notes')
-    base=Path(args.context).resolve().parent
-    if context.get('supplemental_map_evidence_file'): context['supplemental_map_evidence']=read(base/context['supplemental_map_evidence_file'])
+    m=load(args); incoming=read(args.context)
+    if not isinstance(incoming,dict): raise ValueError('Review context must be a JSON object')
+    context={**m.get('final_review_context',{}),**incoming}
+    if not isinstance(context,dict) or not isinstance(context.get('public_notes',[]),list) or any(not isinstance(x,str) for x in context.get('public_notes',[])): raise ValueError('Review context must be sourced JSON with public_notes')
+    base=Path(args.context).resolve().parent; state=Path(m['state_dir'])
+    if incoming.get('supplemental_map_evidence_file'): context['supplemental_map_evidence']=read(base/incoming['supplemental_map_evidence_file'])
     if context.get('supplemental_map_evidence'): analysis.validate_map_evidence(context['supplemental_map_evidence'])
-    context['evidence_documents']=[{'path':str((base/name).resolve()),'sha256':digest((base/name).read_text(encoding='utf-8')),'text':(base/name).read_text(encoding='utf-8')} for name in context.get('evidence_files',[])]
+    if 'evidence_files' in incoming:
+        context['evidence_documents']=[{'path':str((base/name).resolve()),'sha256':digest((base/name).read_text(encoding='utf-8')),'text':(base/name).read_text(encoding='utf-8')} for name in incoming['evidence_files']]
+    else: context.setdefault('evidence_documents',[])
+    revision=incoming.get('review_revision'); record=None; replay=False
+    if revision:
+        prior=read(state/'daily.validated.json')
+        record,replay=analysis.prepare_review_revision(m,revision,prior)
+        if replay: return {'context_sha256':digest(m.get('final_review_context',{})),'revision':m.get('revision',1),'revision_id':record['id'],'replayed':True}
+    video=analysis.register_video_context(m,incoming)
+    if record:
+        if 'finding_text_corrections' not in incoming:
+            corrections=[]
+            for correction in context.get('finding_text_corrections',[]):
+                category={'event':'events','interest_point':'interest_points'}.get(correction.get('category'))
+                number=correction.get('number'); ops=[o for o in revision['operations'] if o['category']==category]
+                if any(o['number']==number for o in ops): continue
+                if category is None or type(number) is not int or not 1<=number<=len(record['prior_daily'][category]): raise ValueError('Prior text correction has stale target')
+                correction=dict(correction); correction['number']=number+sum(len(o['replacements'])-1 for o in ops if 0<o['number']<number); corrections.append(correction)
+            context['finding_text_corrections']=corrections
+        m['review_revision']=record
+        results=[read(state/'analysis'/(p['id']+'.json')) for p in m['packages'] if p['status']=='success']
+        candidate=analysis.validate_daily(record['expected_daily'],m,results)
+        record['expected_daily']=candidate
+        # Persist a recoverable baseline before invalidating geography and approval.
+        directory=state/('review-baseline-'+str(record['base_revision'])); directory.mkdir(exist_ok=True)
+        dump(directory/'daily.json',record['prior_daily'])
+        if (state/'final').is_dir():
+            import shutil
+            for name in report.NAMES:
+                source=state/'final'/name
+                if source.is_file(): shutil.copyfile(source,directory/name)
+        m['revision']=record['base_revision']+1
+        analysis.invalidate_downstream(m,'merged ROOT review revision '+record['id'])
+        m.pop('final_review_package',None); m['status']='awaiting_daily'
+        dump(state/'review-revision.daily.json',candidate)
+    elif context!=m.get('final_review_context') or video['successful_observations']:
+        m.pop('root_final_review',None); m.pop('final_review_package',None)
     m['final_review_context']=context; m['published_verified']=False; save(m)
-    return {'context_sha256':digest(context),'public_notes':len(context.get('public_notes',[]))}
+    return {'context_sha256':digest(context),'public_notes':len(context.get('public_notes',[])),'revision':m.get('revision',1),'revision_id':record['id'] if record else None,'replayed':replay,**video,'video_requests':m.get('video_requests',[])}
 
 def final_review_package(args):
     m=load(args); state=Path(m['state_dir']); daily=read(state/'daily.validated.json')
     bindings=analysis.final_review_bindings(m,daily); cov=report.coverage(m)
     package={'run_id':m['run_id'],'revision':m.get('revision',1),'input_digests':bindings,'required_dimensions':sorted(analysis.REVIEW_DIMENSIONS),'itinerary':m['itinerary']['data'],'daily':daily,'geography':m['geography']['data'],'gps_quality':m.get('gps',{}).get('quality'),'all_spatial_stops':m.get('gps',{}).get('stops',[]),'gps_media_coverage':{k:v for k,v in m.get('gps_association',{}).items() if k!='frame_locations'},'supplement_candidates':m.get('supplemental_pending',[]),'supplement_decisions':m.get('supplemental_decisions',{}),'root_targeted_reviews':m.get('root_review_decisions',[]),'review_context':m.get('final_review_context',{}),'coverage':cov,'final_hashes':m.get('final',{}).get('hashes'),'instructions':'ROOT必须结合行程计划与实际、完整GPS路线/全部停留和媒体覆盖、时间地点矛盾、视觉与转写、主体地标候选、补采处置做实质审查。程序只校验记录完整与依赖摘要，不代替语义判断。所有blocking问题必须处置后才批准；未知可按证据作为限制保留，不编造无素材活动。'}
+    package['revision_baseline']={'base_revision':m.get('revision',1),'base_daily_sha256':digest(daily),'targets':[{'category':category,'number':n,'expected_sha256':digest(item)} for category in ('events','interest_points') for n,item in enumerate(daily[category],1)]}
+    package['revision_baseline']['visual_changes']=[{'review_id':entry['review_id'],'change_sha256':digest(entry['change'])} for entry in daily.get('visual_changes') or []]
+    package.update(video_requests=m.get('video_requests',[]),video_observations=m.get('video_observations',[]),review_revision=m.get('review_revision'),evidence_frames=m.get('frames',[])+m.get('supplemental_frames',[]),transcriptions=m.get('transcription',{}),validated_records=[read(state/'analysis'/(p['id']+'.json')) for p in m['packages'] if p['status']=='success'])
+    package['instructions']+=' 先独立阅读已有证据再对照草稿；双向纠错查漏、考虑竞争解释、检查拆并和检索可用性，分开直接观察与推断。仅为会改变检索结论的具体问题升级证据：已有帧/ASR→已有补帧→最短原片。依运行时实际能力读取，记录实际范围和模态；文本/图像宿主保留无法确认的连续动作，不虚报视频或音频已读，不重开已完成补帧队列。'
     package['package_id']=digest(package)[:24]; path=state/'final-review.package.json'; dump(path,package)
     template={'reviewer':'ROOT','package_id':package['package_id'],'conclusion':'pending','reason':'TODO','checked_dimensions':[],'issues':[],'remaining_unknowns':[],'blocking_remaining':None}
     dump(state/'final-review.template.json',template)
@@ -972,11 +1049,15 @@ def render(args):
     resolve_supplements(m)
     results=[read(Path(m['state_dir'])/'analysis'/(p['id']+'.json')) for p in m['packages'] if p['status']=='success']
     daily=analysis.validate_daily(read(args.daily),m,results) if args.daily else None
-    if daily: dump(Path(m['state_dir'])/'daily.validated.json',daily)
+    if daily:
+        dump(Path(m['state_dir'])/'daily.validated.json',daily)
+        if m.get('review_revision'): m['review_revision']['status']='applied'; m['review_revision']['applied_daily_sha256']=digest(daily)
     result=report.render(m,results,Path(m['state_dir'])/'final',daily=daily); m['status']=result['status']; m['final']=result; m['published_verified']=False; save(m); return result
 
 def publish(args):
-    m=load(args); result=report.publish(m,Path(m['state_dir'])/'final',m['config']['source_root']); save(m); return result
+    m=load(args)
+    try: return report.publish(m,Path(m['state_dir'])/'final',m['config']['source_root'])
+    finally: save(m)
 
 def approve_final(args):
     m=load(args); result=report.approve_final(m,Path(m['state_dir'])/'final',args.reviewer,args.reason,read(args.review_result)); save(m); return result
@@ -1029,7 +1110,9 @@ def main():
         if name=='attach-itinerary': p.add_argument('--itinerary',required=True); p.add_argument('--map-evidence')
         if name=='geography-package': p.add_argument('--daily',required=True); p.add_argument('--research-evidence',help='Sourced research notes; candidates remain subject to dedicated geography Agent review')
         if name=='import-geography': p.add_argument('--result',required=True)
-        if name=='review-frames': p.add_argument('--frame-id',action='append',required=True); p.add_argument('--reviewer',choices=('ROOT',),required=True); p.add_argument('--reason',required=True)
+        if name=='review-frames':
+            choice=p.add_mutually_exclusive_group(required=True);choice.add_argument('--frame-id',action='append');choice.add_argument('--request',help='Existing bounded video-request JSON; prepare exact PTS frames without first encoding an MP4')
+            p.add_argument('--reviewer',choices=('ROOT',),required=True);p.add_argument('--reason',required=True)
         if name=='map-lookup': p.add_argument('--requests',required=True); p.add_argument('--provider',choices=('photon','osm'),required=True); p.add_argument('--output',required=True); p.add_argument('--retry-failed',action='store_true')
         if name=='subject-targets': p.add_argument('--targets'); p.add_argument('--template')
         if name=='gps-build': p.add_argument('--fit-dir',required=True); p.add_argument('--output',required=True); p.add_argument('--date'); p.add_argument('--timezone',default='Asia/Shanghai')
@@ -1059,6 +1142,7 @@ def main():
         if name=='naming-review': p.add_argument('--reviewer',choices=('ROOT',),required=True); p.add_argument('--reason',required=True)
         if name=='audio': p.add_argument('--protocol'); p.add_argument('--discover',action='store_true'); p.add_argument('--chunks',type=int); p.add_argument('--acknowledge')
     args=parser.parse_args()
+    if args.action=='vision-work': load(args)
     if args.action in ('vision-queue','vision-work'):
         print(json.dumps(funcs[args.action](args),ensure_ascii=False,indent=2),flush=True); return
     with RunLock(args.state):

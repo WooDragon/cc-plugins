@@ -42,6 +42,8 @@ python scripts/query_index.py status --db LOCAL_CACHE.duckdb
 
 路径只按“正式发布日目录＋sources.relative_path”在库根内精确联接DIT当前路径，兼容schema 1在Windows生成的反斜杠相对路径，校验后规范为`/`；DIT路径仍须POSIX格式。忽略分析中历史绝对`path`；不按basename或未知SHA猜合并。所有本地ID仅在发布位置内有效，返回的run/revision只用于溯源。未匹配DIT的分析来源与未分析DIT均保留。CLI不会探测原视频是否在线，`original_path`是索引定位而非已验证可访问承诺。
 
+视频证据以`video_interval`返回实际支持的文件内观察区间，不等于已精确找到事件起止；旧精度值含义不变。事件/动态冲突按发布中的当前处置生效，原canonical动态审计保留而不同时成为有效命中。未知证据合同不得静默忽略后接收。
+
 ## 刷新与失效
 
 `refresh`读取索引字节摘要做增量；先校验完整快照，按DIT文件或正式日发布目录在事务内替换该输入，重复刷新不追加记录。三成果复用run/revision/context/hash链，并比较读取前后的Markdown提交标记；半发布或不一致组拒绝进入新快照。不会用mtime/size代替内容校验。
