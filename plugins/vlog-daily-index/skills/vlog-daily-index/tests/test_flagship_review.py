@@ -447,10 +447,47 @@ class FlagshipReview(unittest.TestCase):
                                 check=True, capture_output=True, text=True)
         result = json.loads(output.stdout)
         video_track = next(s for s in result['streams'] if s['codec_type'] == 'video')
-        self.assertGreater(int(video_track.get('nb_frames', 0)), 1)
+        audio_track = next(s for s in result['streams'] if s['codec_type'] == 'audio')
+        self.assertEqual(int(video_track['nb_frames']), 150)
         self.assertAlmostEqual(float(video_track['start_time']), 0, delta=0.05)
         self.assertAlmostEqual(float(video_track['duration']), 6, delta=0.08)
+        self.assertAlmostEqual(float(audio_track['start_time']), 0, delta=0.05)
+        self.assertAlmostEqual(float(audio_track['duration']), 6, delta=0.08)
+        self.assertAlmostEqual(clip['container_seek'], 7, delta=0.05)
         self.assertEqual(clip['clip_offset'], 2)
+
+    def test_real_rotated_clip_bakes_display_orientation_and_keeps_optional_audio(self):
+        ff = os.environ.get('VLOG_TEST_FFMPEG'); fp = os.environ.get('VLOG_TEST_FFPROBE')
+        if not ff or not fp: self.skipTest('Explicit FFmpeg/ffprobe required')
+        source_path = self.root/'landscape.mp4'; rotated = self.root/'portrait.mp4'
+        subprocess.run([ff, '-hide_banner', '-loglevel', 'error',
+                        '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=25:duration=10',
+                        '-f', 'lavfi', '-i', 'sine=frequency=440:duration=10',
+                        '-c:v', 'libx264', '-c:a', 'aac', str(source_path)],
+                       check=True, capture_output=True)
+        # FFmpeg 9 uses display_rotation; earlier versions accept rotate metadata.
+        help_text = subprocess.run([ff, '-hide_banner', '-h', 'full'],
+                                  check=True, capture_output=True, text=True).stdout
+        rotation = (['-display_rotation:v:0', '90', '-i', str(source_path)]
+                    if '-display_rotation' in help_text else
+                    ['-i', str(source_path), '-metadata:s:v:0', 'rotate=90'])
+        subprocess.run([ff, '-hide_banner', '-loglevel', 'error', *rotation,
+                        '-map', '0', '-c', 'copy', str(rotated)], check=True, capture_output=True)
+        source = media.probe(rotated, fp, self.root); source.update(id='s', role='camera')
+        original = next(s for s in source['probe']['streams'] if s['codec_type'] == 'video')
+        self.assertTrue(any(abs(abs(s.get('rotation', 0))-90) < 0.1
+                            for s in original.get('side_data_list', [])))
+        self.m['sources'] = [source]; self.m['config'].update(ffmpeg=ff, ffprobe=fp)
+        clip = media.prepare_review_clip(self.m, self.request('rotation', 2, 4))
+        result = json.loads(subprocess.run([fp, '-v', 'error', '-show_streams', '-of',
+                                           'json', clip['path']], check=True,
+                                          capture_output=True, text=True).stdout)
+        video = next(s for s in result['streams'] if s['codec_type'] == 'video')
+        audio = next(s for s in result['streams'] if s['codec_type'] == 'audio')
+        self.assertEqual((video['width'], video['height']), (90, 160))
+        self.assertFalse(any(s.get('rotation', 0) for s in video.get('side_data_list', [])))
+        self.assertEqual(int(video['nb_frames']), 50)
+        self.assertAlmostEqual(float(audio['duration']), 2, delta=0.08)
 
     def test_nonempty_audio_only_decode_is_not_a_prepared_video(self):
         self.m['config']['ffprobe'] = 'synthetic-ffprobe'

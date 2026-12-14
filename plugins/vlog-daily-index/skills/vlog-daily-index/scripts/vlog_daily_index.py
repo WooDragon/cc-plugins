@@ -13,7 +13,11 @@ HOST_MODEL_ROLES={
     'claude-code':{'vision':'vlog-daily-index:vlog-vision','semantic':'vlog-daily-index:vlog-semantic','geography':'vlog-daily-index:vlog-geography','semantic_reasoning_effort':'high','final_review':'ROOT','supplement_decision':'ROOT'}}
 
 def save(m): dump(Path(m['state_dir'])/'manifest.json',m)
-def load(args): return read(Path(args.state)/'manifest.json')
+def load(args):
+    state=Path(args.state).resolve(); m=read(state/'manifest.json')
+    if Path(m['state_dir']).resolve()!=state:
+        raise ValueError('State path differs from manifest state_dir; do not resume an unrelocated state copy')
+    return m
 def vision_role(m): return (m.get('config',{}).get('model_roles') or {}).get('vision')
 
 def extraction_options(m,frame=None):
@@ -67,7 +71,25 @@ def selected_sources(m,args):
 def no_asr_mode(m,args=None):
     if not m['config'].get('asr_disabled'): return False
     sources=m.get('sources',[])
-    if not m['config'].get('no_asr_probe_complete') or not sources or any(source.get('status')!='ready' or source.get('audio') is not False for source in sources):
+    if not sources or any(source.get('status')!='ready' or source.get('audio') is not False for source in sources):
+        raise ValueError('--no-asr requires complete probing and every source to be readable and ffprobe-confirmed without audio')
+    if 'no_asr_probe_complete' not in m['config']:
+        # Old silent runs predate the completion marker. Recheck only registered
+        # sources; preserve their evidence identities and never restart media/ASR.
+        root=Path(m['config']['source_root']).resolve()
+        if len({source['id'] for source in sources})!=len(sources):
+            raise ValueError('--no-asr legacy verification requires unique source identities')
+        for source in sources:
+            path=Path(source['path']).resolve()
+            if path==root or not path.is_relative_to(root) or not media.unchanged(source):
+                raise ValueError('--no-asr legacy verification failed: source changed or escaped registered root')
+            probed=media.probe(Path(source['path']),m['config']['ffprobe'],Path(m['config']['source_root']))
+            if probed.get('id')!=source['id'] or probed.get('status')!='ready' or probed.get('audio') is not False:
+                raise ValueError('--no-asr legacy verification failed: source changed, unreadable or has audio')
+        if any(not media.unchanged(source) for source in sources):
+            raise ValueError('--no-asr legacy verification failed: source changed during probing')
+        m['config']['no_asr_probe_complete']=True
+    if m['config'].get('no_asr_probe_complete') is not True:
         raise ValueError('--no-asr requires complete probing and every source to be readable and ffprobe-confirmed without audio')
     return True
 
@@ -271,7 +293,11 @@ def import_results(args,manifest=None):
             if p['status']=='invalid' and not getattr(args,'refresh',False): continue
             if (p['status']=='success' and not getattr(args,'refresh',False)) or not Path(p['result_path']).exists(): continue
             try:
-                result=analysis.validate_result(read(p['path']),read(p['result_path']))
+                payload=read(p['path'])
+                if payload.get('review_request'):
+                    from vlog_index.review_frames import check_package
+                    check_package(m,p,payload)
+                result=analysis.validate_result(payload,read(p['result_path']))
                 state.put(p['id'],'analysis','success',result); p['status']='success'; imported.append(p['id'])
                 if not p.get('supplemental'):
                     for req in result['supplemental_requests']:
@@ -279,6 +305,7 @@ def import_results(args,manifest=None):
                         rejected=m.get('supplemental_decisions',{}).get(request_id,{}).get('decision')=='reject'
                         if not rejected and not any(digest(r)==request_id for r in m.setdefault('supplemental_pending',[])): m['supplemental_pending'].append(candidate)
                 dump(Path(m['state_dir'])/'analysis'/(p['id']+'.json'),result)
+                if payload.get('review_request'):p['review_result_sha256']=store.file_hash(p['result_path'])
                 if p['result_path'] not in m['temporary_artifacts']: m['temporary_artifacts'].append(p['result_path'])
             except Exception as e:
                 p['status']='invalid'; p['error']=str(e); p['invalid_result_sha256']=store.file_hash(p['result_path'])
@@ -845,6 +872,9 @@ def import_geography(args):
 def review_frames(args):
     m=load(args)
     if args.reviewer!='ROOT' or not args.reason.strip(): raise ValueError('Targeted review retrieval requires a ROOT decision and reason')
+    if getattr(args,'request',None):
+        from vlog_index.review_frames import prepare as prepare_frames
+        result=prepare_frames(m,read(args.request),args.reviewer,args.reason,extraction_options(m));save(m);return result
     known={f['id']:f for f in m['frames']+m.get('supplemental_frames',[])}; sources={s['id']:s for s in m['sources']}; result=[]
     for frame_id in args.frame_id:
         if frame_id not in known: raise ValueError('Unknown existing frame id: '+frame_id)
@@ -951,7 +981,7 @@ def attach_review_context(args):
         prior=read(state/'daily.validated.json')
         record,replay=analysis.prepare_review_revision(m,revision,prior)
         if replay: return {'context_sha256':digest(m.get('final_review_context',{})),'revision':m.get('revision',1),'revision_id':record['id'],'replayed':True}
-    video=analysis.register_video_context(m,context)
+    video=analysis.register_video_context(m,incoming)
     if record:
         if 'finding_text_corrections' not in incoming:
             corrections=[]
@@ -1080,7 +1110,9 @@ def main():
         if name=='attach-itinerary': p.add_argument('--itinerary',required=True); p.add_argument('--map-evidence')
         if name=='geography-package': p.add_argument('--daily',required=True); p.add_argument('--research-evidence',help='Sourced research notes; candidates remain subject to dedicated geography Agent review')
         if name=='import-geography': p.add_argument('--result',required=True)
-        if name=='review-frames': p.add_argument('--frame-id',action='append',required=True); p.add_argument('--reviewer',choices=('ROOT',),required=True); p.add_argument('--reason',required=True)
+        if name=='review-frames':
+            choice=p.add_mutually_exclusive_group(required=True);choice.add_argument('--frame-id',action='append');choice.add_argument('--request',help='Existing bounded video-request JSON; prepare exact PTS frames without first encoding an MP4')
+            p.add_argument('--reviewer',choices=('ROOT',),required=True);p.add_argument('--reason',required=True)
         if name=='map-lookup': p.add_argument('--requests',required=True); p.add_argument('--provider',choices=('photon','osm'),required=True); p.add_argument('--output',required=True); p.add_argument('--retry-failed',action='store_true')
         if name=='subject-targets': p.add_argument('--targets'); p.add_argument('--template')
         if name=='gps-build': p.add_argument('--fit-dir',required=True); p.add_argument('--output',required=True); p.add_argument('--date'); p.add_argument('--timezone',default='Asia/Shanghai')
@@ -1110,6 +1142,7 @@ def main():
         if name=='naming-review': p.add_argument('--reviewer',choices=('ROOT',),required=True); p.add_argument('--reason',required=True)
         if name=='audio': p.add_argument('--protocol'); p.add_argument('--discover',action='store_true'); p.add_argument('--chunks',type=int); p.add_argument('--acknowledge')
     args=parser.parse_args()
+    if args.action=='vision-work': load(args)
     if args.action in ('vision-queue','vision-work'):
         print(json.dumps(funcs[args.action](args),ensure_ascii=False,indent=2),flush=True); return
     with RunLock(args.state):

@@ -17,8 +17,8 @@
 | 7. 地图 | `map-lookup --requests FILE --provider photon\|osm --output FILE` | Agent按事件对应可信GPS选择查询点/对象；工具保存实际响应和缓存，不编造地图成功 |
 | 8. 专项主体 | `subject-targets --template FILE`、`subject-targets --targets FILE` |语义Agent标需核验的主要地标/自然主体并填目标JSON；不能用空targets绕过明显主体 |
 | 9. 地理 | `geography-package --daily FILE [--research-evidence FILE]`、`import-geography --result FILE` |地理Agent（high）填自动生成geography.template.json；引用现有帧、GPS、路线、地图，给近似/候选/未知与主体核验 |
-| 10. 局部证据 | `review-frames --frame-id ID --reviewer ROOT --reason ...`；`supplement --list-requests`、`decide-supplement`、`supplement` | ROOT决定已有时码取回或一轮补采；已有证据取回不改计划/原包身份；受影响的视觉、语义与地理结果仅局部回流 |
-| 11. 完整输出 | `attach-review-context --context FILE`、`render --daily FILE` | 记录说明、正式视频证据和绑定基线的合并修订；结构变化一次daily回流并完整重建geography，生成实际待审三成果，见[旗舰复核](flagship-review.md) |
+| 10. 局部证据 | `review-frames --frame-id ID`或`--request FILE`，均需`--reviewer ROOT --reason ...`；`supplement --list-requests`、`decide-supplement`、`supplement`、`shot-work`、`import-results` | 先复用原帧/成功补采；frame-id只取回原ID；终审request复用有界问题、本地PTS帧和原Result/import-results，由同一ROOT实际逐图观察，不先提重复视频、不重开初筛轮。独立prepare/validate或研究工具网格不自动成为日级证据。证据仍不足就记录限制并停止 |
+| 11. 完整输出 | `attach-review-context --context FILE`、`render --daily FILE` | 记录说明及绑定基线的合并修订；只有宿主实际支持原生视频才登记视频观察，图文降级沿用合法frame ID。结构变化一次daily回流并完整重建geography，生成实际待审三成果，见[旗舰复核](flagship-review.md) |
 | 12. 实质终审 | `final-review-package`、`approve-final --review-result FILE --reviewer ROOT --reason ...` | ROOT先独立读证据再对照草稿查错漏/竞争解释/拆并，按能力最小补证，填写全部维度与处置，未决blocking为0才批准 |
 | 13. 发布恢复 | `publish`、`cleanup`、`status` | 回读一致才清登记temp；同state恢复，原片只读，无额外用户确认 |
 | 可选每日目录命名 | `naming-plan --config FILE --library-root ROOT --index CSV`、`naming-review --plan FILE`、`naming-apply --plan FILE` | 先审证据，再选固定行程区域＋2–3主题，ROOT核验；默认dry-run，实际迁移须用户已授权，随后重渲染/受影响终审再发布，详见[命名约定](naming.md) |

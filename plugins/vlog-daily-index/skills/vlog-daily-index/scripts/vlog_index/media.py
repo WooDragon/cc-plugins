@@ -181,14 +181,15 @@ def select_hardware(ffmpeg, source, directory):
         except Exception as e: attempts.append({**candidate,'ok':False,'seconds':time.monotonic()-start,'error':str(e)})
     raise RuntimeError(json.dumps(attempts,ensure_ascii=False))
 
-def extract_block(ffmpeg, source, block, output_dir, candidate, audio_output=None,preview=None,diagnostics=None,select_before_download=False):
+def extract_block(ffmpeg, source, block, output_dir, candidate, audio_output=None,preview=None,diagnostics=None,select_before_download=False,coalesce_requests=False):
     output_dir=Path(output_dir); output_dir.mkdir(parents=True,exist_ok=True)
     offset=source['start_pts']; points=block['samples']; args,download=hardware_args(candidate)
     # Planned decimal rounding must not move an exact final-frame threshold past EOF.
     expressions=['eq(n,0)' if t==block['start'] else f'gte(t,{t+offset-0.00001:.9f})*lt(prev_pts*TB,{t+offset-0.00001:.9f})' for t in points]
     transform=(preview['filter']+',' if preview and preview.get('applied') else '')
     selection="select='"+'+'.join(expressions)+"',"
-    vf=(selection+download if select_before_download else download+selection)+"showinfo,setpts=PTS-STARTPTS,"+transform+"scale=w='min(960,iw)':h='min(960,ih)':force_original_aspect_ratio=decrease"
+    before="showinfo=checksum=0," if coalesce_requests else ''
+    vf=before+(selection+download if select_before_download else download+selection)+"showinfo,setpts=PTS-STARTPTS,"+transform+"scale=w='min(960,iw)':h='min(960,ih)':force_original_aspect_ratio=decrease"
     cmd=[ffmpeg,'-hide_banner','-loglevel','verbose' if diagnostics else 'info',*args,'-ss',block['start'],'-t',block['end']-block['start'],'-copyts','-i',source['path'],'-map','0:v:0','-an','-vf',vf,'-fps_mode','vfr','-q:v','3','-y',output_dir/'%04d.jpg']
     if audio_output:
         Path(audio_output).parent.mkdir(parents=True,exist_ok=True)
@@ -208,14 +209,33 @@ def extract_block(ffmpeg, source, block, output_dir, candidate, audio_output=Non
     process_end=time.monotonic()
     if diagnostics: Path(diagnostics).write_text(result.stderr,encoding='utf-8')
     if audio_output and not valid_audio(audio_output,block['end']-block['start']): raise RuntimeError('Incomplete combined WAV output')
-    pts=[float(t) for t in re.findall(r'Parsed_showinfo[^\n]*\bn:\s*\d+[^\n]*pts_time:([\d.eE+-]+)',result.stderr)]
+    logged=re.findall(r'Parsed_showinfo_(\d+)[^\n]*\bn:\s*\d+[^\n]*pts_time:([\d.eE+-]+)',result.stderr)
+    decoded=[float(t) for index,t in logged if index=='0'] if coalesce_requests else []
+    pts=[float(t) for index,t in logged if not coalesce_requests or index!='0']
     images=sorted(output_dir.glob('*.jpg'))
-    if len(images)!=len(pts) or len(pts)!=len(points): raise SamplingPlanError(f'Incomplete extraction: planned={len(points)}, images={len(images)}, pts={len(pts)}\n'+result.stderr[-5000:])
+    if len(images)!=len(pts) or (len(pts)!=len(points) and not coalesce_requests): raise SamplingPlanError(f'Incomplete extraction: planned={len(points)}, images={len(images)}, pts={len(pts)}\n'+result.stderr[-5000:])
+    matched=[[p] for p in points]
+    if coalesce_requests:
+        # Select expressions are ORed: several thresholds can cross at the
+        # same decoded frame. The pre-select log proves the first real PTS
+        # crossing each threshold, so a genuinely missing selected frame fails.
+        # Retain that real PTS once, with all requests;
+        # never infer a CFR lattice or fill an absent terminal frame.
+        matched=[[] for _ in pts]
+        for planned in points:
+            actual=next((t for t in decoded if t>=planned+offset-0.00001),None)
+            if planned==block['start'] and decoded:actual=decoded[0]
+            index=next((i for i,t in enumerate(pts) if actual is not None and abs(t-actual)<1e-9),None)
+            if index is None:raise SamplingPlanError('No decoded PTS for planned review time '+str(planned))
+            matched[index].append(planned)
+        if any(not values for values in matched):raise SamplingPlanError('Unexpected decoded review frame without a planned threshold')
     frames=[]
-    for n,(planned,actual,img) in enumerate(zip(points,pts,images)):
+    for n,(requests,actual,img) in enumerate(zip(matched,pts,images)):
+        planned=requests[0]
         verify_image(img); actual-=offset
-        if abs(actual-planned)>max(0.25,2/source['fps']): raise RuntimeError(f'PTS mismatch {planned} -> {actual}')
+        if any(abs(actual-t)>max(0.25,2/source['fps']) for t in requests): raise RuntimeError(f'PTS mismatch {requests} -> {actual}')
         frames.append({'id':f'{source["id"]}-b{block["index"]:03}-f{n:03}','source_id':source['id'],'planned_time':planned,'time':actual,'pts':actual+offset,'path':str(img),'precision':'decoded_frame_pts'})
+        if len(requests)>1:frames[-1]['planned_times']=requests
         if preview: frames[-1]['preview']=preview
         if select_before_download: frames[-1]['extraction_pipeline']='select_first_v3'
     if diagnostics:
@@ -463,7 +483,9 @@ def prepare_review_clip(manifest,request):
         container_origin=float(raw.get('format',{}).get('start_time',0) or 0)
         seek=start+video_origin-container_origin
         if not math.isfinite(seek) or seek<0: raise ValueError('Cannot map source video origin to container seek clock')
-        command([manifest['config']['ffmpeg'],'-hide_banner','-loglevel','error','-ss',seek,'-i',source['path'],'-t',end-start,'-map','0:v:0','-map','0:a?','-fps_mode','vfr','-enc_time_base:v','-1','-c:v','libx264','-preset','fast','-crf','20','-c:a','aac','-y',temporary])
+        # Preserve demuxer PTS: the default encoder time base can quantize VFR
+        # frames, while the legacy numeric alias -1 is rejected by FFmpeg 9.
+        command([manifest['config']['ffmpeg'],'-hide_banner','-loglevel','error','-ss',seek,'-i',source['path'],'-t',end-start,'-map','0:v:0','-map','0:a?','-fps_mode','vfr','-enc_time_base:v','demux','-c:v','libx264','-preset','fast','-crf','20','-c:a','aac','-y',temporary])
         if not temporary.is_file() or not temporary.stat().st_size: raise ValueError('Empty review clip')
         check=json.loads(command([manifest['config']['ffprobe'],'-v','error','-show_streams','-show_format','-of','json',temporary],120).stdout)
         stream=next((r for r in check.get('streams',[]) if r.get('codec_type')=='video'),None)

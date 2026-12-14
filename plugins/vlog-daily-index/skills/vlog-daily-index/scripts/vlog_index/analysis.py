@@ -229,7 +229,13 @@ def final_review_bindings(manifest,daily):
     state=Path(manifest['state_dir']); records=[]
     for package in manifest.get('packages',[]):
         path=state/'analysis'/(package['id']+'.json')
-        if package['status']=='success' and path.is_file(): records.append({'package_id':package['id'],'sha256':file_hash(path)})
+        if package['status']=='success' and path.is_file():
+            row={'package_id':package['id'],'sha256':file_hash(path)}
+            if package.get('review_package_sha256'):
+                from .review_frames import check_package
+                check_package(manifest,package,current=False)
+                row.update(package_sha256=package['review_package_sha256'],result_sha256=package['review_result_sha256'])
+            records.append(row)
     final_dir=state/'final'
     return {**geography_bindings(manifest,daily),'gps_context_sha256':digest(manifest.get('gps',{})),'source_context_sha256':digest([{k:s.get(k) for k in ('id','status','role','metadata','size','mtime_ns','sidecars')} for s in manifest.get('sources',[])]),'geography_sha256':geography['sha256'],'transcription_sha256':digest(manifest.get('transcription',{})),'visual_records_sha256':digest(records),'subject_targets_sha256':digest(manifest.get('subject_review_targets',[])),'supplement_decisions_sha256':digest({'pending':manifest.get('supplemental_pending',[]),'decisions':manifest.get('supplemental_decisions',{}),'plans':manifest.get('supplemental_plans',{})}),'video_evidence_sha256':digest(manifest.get('video_observations',[])),'review_revision_sha256':digest(manifest.get('review_revision',{})),'review_context_sha256':digest(manifest.get('final_review_context',{})),'rendered_files_sha256':digest({p.name:file_hash(p) for p in final_dir.glob('AI_*') if p.is_file()})}
 
@@ -286,6 +292,9 @@ class DailyResult(BaseModel):
 def validate_daily(value,manifest,validated_results):
     """The semantic Agent supplies semantic merging; deterministic code checks provenance."""
     parsed=DailyResult.model_validate(value).model_dump()
+    from .review_frames import check_package
+    for p in manifest.get('packages',[]):
+        if p.get('review_package_sha256') and p['status']=='success':check_package(manifest,p,current=False)
     if 'visual_changes' not in value:parsed.pop('visual_changes',None)
     if 'visual_change_dispositions' not in value:parsed.pop('visual_change_dispositions',None)
     validate_revision_result(parsed,manifest)
@@ -297,6 +306,7 @@ def validate_daily(value,manifest,validated_results):
     analysed={fid for p in manifest['packages'] if p['status']=='success' for fid in p['core_frame_ids']}
     evidence={f['id']:f for f in manifest.get('frames',[])+manifest.get('supplemental_frames',[]) if f['id'] in analysed}
     frame_ids=set(evidence)
+    review_ids={fid for p in manifest['packages'] if p.get('review_package_sha256') and p['status']=='success' for fid in p['core_frame_ids']}
     video=validated_video_evidence(manifest)
     if set(video)&frame_ids: raise ValueError('Video evidence identity collides with a frame')
     evidence.update(video)
@@ -321,6 +331,10 @@ def validate_daily(value,manifest,validated_results):
                 if 'time' in e and not c['start']-0.25<=e['time']<=c['end']+0.25: raise ValueError('Daily frame outside clip')
                 if 'start' in e and not (e['start']<=c['end'] and e['end']>=c['start']): raise ValueError('Daily transcript outside clip')
             cited=[evidence[eid] for eid in c['evidence_ids']]
+            if review_ids.intersection(c['evidence_ids']):
+                actual=[evidence[eid]['time'] for eid in c['evidence_ids'] if eid in frame_ids]
+                if c['precision'] not in ('sampled_frames','decoded_frame_pts') or abs(c['start']-min(actual))>1e-6 or abs(c['end']-max(actual))>1e-6:
+                    raise ValueError('Review daily claim must retain the cited actual PTS envelope and frame precision')
             videos=[video[eid] for eid in c['evidence_ids'] if eid in video]
             if videos and c['precision']!='video_interval' and not any(eid in frame_ids for eid in c['evidence_ids']): raise ValueError('Video observation cannot masquerade as actual frame evidence')
             if c['precision']=='video_interval':
@@ -336,7 +350,7 @@ def validate_daily(value,manifest,validated_results):
     validate_change_dispositions(parsed,manifest,evidence)
     return parsed
 
-def make_packages(source,frames,transcripts,output_dir,gps=None,size=10,visual_mode=None):
+def make_packages(source,frames,transcripts,output_dir,gps=None,size=10,visual_mode=None,review_request=None):
     output_dir=Path(output_dir); packages=[]
     for start in range(0,len(frames),size):
         core=frames[start:start+size]
@@ -353,6 +367,9 @@ def make_packages(source,frames,transcripts,output_dir,gps=None,size=10,visual_m
         if visual_mode:
             payload['visual_package_mode']=visual_mode
             payload['transcript_policy']='Pure visible-content observations only; complete independent ASR is supplied to the semantic Agent in the daily package. Never infer speech or audio events.'
+        if review_request:
+            payload['review_request']=review_request
+            payload['instructions']+=' 本包由同一旗舰ROOT针对终审疑点实际逐图复核；不是重新初筛或连续视频。analysed_frame_ids须与frames完整同序，每个核心帧有观察；只引用本包实际PTS帧，不再提出supplemental_requests，不能声明video_interval或未采样动作精确边界。'
         payload['package_id']=digest(payload)[:24]
         payload['result_path']=str(output_dir/(payload['package_id']+'.result.json'))
         path=output_dir/(payload['package_id']+'.package.json'); dump(path,payload)
@@ -402,6 +419,9 @@ def validate_result(package,result):
     if data['package_id']!=package['package_id']: raise ValueError('package id mismatch')
     all_frames={f['id']:f for f in package['frames']}; tr={t['id']:t for t in package['transcripts']}; allowed={**all_frames,**tr}
     analysed=data['analysed_frame_ids']
+    if package.get('review_request'):
+        if analysed!=[f['id'] for f in package['frames']]:raise ValueError('ROOT review must actually observe every supplied frame in time order')
+        if data['supplemental_requests']:raise ValueError('Final review frames cannot open a recursive supplement round')
     if len(analysed)!=len(set(analysed)) or set(analysed)!=set(all_frames): raise ValueError('Every supplied image must be analysed, including boundary context')
     sid=package['source']['id']; duration=package['source']['duration']
     def check(clip):
@@ -411,6 +431,9 @@ def validate_result(package,result):
             e=allowed[eid]
             if 'time' in e and not clip['start']-0.25<=e['time']<=clip['end']+0.25: raise ValueError('frame evidence lies outside claimed clip')
             if 'start' in e and not (e['start']<=clip['end'] and e['end']>=clip['start']): raise ValueError('transcript evidence lies outside claimed clip')
+        if package.get('review_request'):
+            times=[all_frames[e]['time'] for e in clip['evidence_ids']]
+            if abs(clip['start']-min(times))>1e-6 or abs(clip['end']-max(times))>1e-6:raise ValueError('Review claim must exactly envelope its cited actual PTS frames')
     observed=set()
     for o in data['observations']:
         check(o); observed.update(e for e in o['evidence_ids'] if e in all_frames)
@@ -452,7 +475,7 @@ def validated_video_evidence(manifest):
         evidence[row['id']]=row
     return evidence
 
-def register_video_context(manifest,context):
+def register_video_context(manifest,context,prepare_clips=True):
     from . import media
     requests=copy.deepcopy(manifest.get('video_requests',[])); observations=copy.deepcopy(manifest.get('video_observations',[]))
     by_id={r['id']:r for r in requests}
@@ -462,12 +485,15 @@ def register_video_context(manifest,context):
         old=by_id.get(raw['id'])
         if old and any(old.get(k)!=v for k,v in raw.items()): raise ValueError('Video request identity reused with different input')
         if old:
-            if old.get('prepared_clip',{}).get('status')!='failed': continue
+            if not prepare_clips or old.get('prepared_clip',{}).get('status') not in (None,'failed'): continue
             requests.remove(old)
         source=next((s for s in manifest['sources'] if s['id']==raw['source_id']),None)
         if source is None: raise ValueError('Unknown review source')
         media.review_interval(raw.get('start'),raw.get('end'),source['duration'])
-        row=copy.deepcopy(raw)
+        row=copy.deepcopy(old or raw)
+        if not prepare_clips:
+            requests.append(row); by_id[row['id']]=row
+            continue
         covered=sorted((max(row['start'],o['start']),min(row['end'],o['end']),o['id']) for o in observations if o.get('status')=='success' and o.get('source_id')==row['source_id'] and 'video' in o.get('modalities',[]) and o['start']<row['end'] and o['end']>row['start'])
         cursor=row['start']; missing=[]
         for a,b,eid in covered:

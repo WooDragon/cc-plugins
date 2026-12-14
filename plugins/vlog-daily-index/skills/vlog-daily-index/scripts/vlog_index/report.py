@@ -49,7 +49,7 @@ def render(manifest,results,output_dir,daily=None):
     index={**common,'archival_date':manifest['config'].get('date'),'timezone':manifest['config'].get('timezone','Asia/Shanghai'),'coverage':cov,'events':events,'interest_points':poi,'sources':manifest['sources'],'gps':manifest.get('gps'),'hardware':manifest.get('hardware'),'versions':manifest.get('versions',{}),'config':manifest['config'],'transcript_sha256':file_hash(output/NAMES[0]),'limitations':['10秒均匀粗扫不代表逐帧观看，可能漏掉采样间短暂事件。','未提供行程；不凭画面猜具体山名。','拍摄时间或播放速度未验证的素材只提供文件内定位；位置表示拍摄者而非远处景物。']}
     dump(output/NAMES[1],index)
     index['source_failures']=cov['failed_sources']; index['sampling_adjustments']=manifest.get('plan_adjustments',[])
-    index['evidence_frames']=[{k:f.get(k) for k in ('id','source_id','planned_time','time','pts','precision')} for f in manifest.get('frames',[])+manifest.get('supplemental_frames',[])]
+    index['evidence_frames']=[{**{k:f.get(k) for k in ('id','source_id','planned_time','time','pts','precision')},**({'planned_times':f['planned_times']} if 'planned_times' in f else {})} for f in manifest.get('frames',[])+manifest.get('supplemental_frames',[])]
     index['visual_changes']=(daily or {}).get('visual_changes') or []
     index['visual_change_dispositions']=(daily or {}).get('visual_change_dispositions') or []
     index['video_requests']=manifest.get('video_requests',[])
