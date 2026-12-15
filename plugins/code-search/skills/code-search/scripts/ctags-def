@@ -35,6 +35,11 @@ if ! command -v jq >/dev/null 2>&1; then
   exit 2
 fi
 
+if ! ctags --list-features 2>/dev/null | awk '{print $1}' | grep -qx json; then
+  printf 'ctags-def: ctags 未启用 JSON 输出支持（缺少 json feature）\n' >&2
+  exit 2
+fi
+
 dir_abs="$(cd "$dir" && pwd -P)" || exit 2
 
 # Keep only exact tag-name matches: path:line kind name

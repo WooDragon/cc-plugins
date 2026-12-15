@@ -220,6 +220,16 @@ EOF
   [ "$output" = "src/a.go:1 func FindThing" ]
 }
 
+@test "Given a symlink to a file outside a git repo, ctags-def ignores the target in git mode" {
+  require_universal_ctags
+  printf 'package y\nfunc OutsideThing() {}\n' > "$BATS_TEST_TMPDIR/outside.go"
+  ln -s "$BATS_TEST_TMPDIR/outside.go" "$REPO/src/linked.go"
+  git -C "$REPO" add -A
+  git -C "$REPO" -c user.name=test -c user.email=test@example.com commit -qm link
+  run "$HELPER_PATH" OutsideThing "$REPO"
+  [ "$status" -eq 1 ]
+}
+
 @test "Given jq missing from PATH, ctags-def exits 2 and names jq" {
   local fake="$BATS_TEST_TMPDIR/no-jq-bin"
   mkdir -p "$fake"

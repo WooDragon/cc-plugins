@@ -14,7 +14,8 @@ Checks:
      code-search hint in the same run
   2) grep_head_nudge — PostToolUse:Bash hook emits the head -1 truncation note
   3) lsp_raw (with --file) — direct LSP documentSymbol call succeeds
-  4) lsp_routing (with --file, when LSP is available) — Skill + successful LSP use
+  4) lsp_routing (with --file, when LSP is available) — neutral prompt; Skill
+     invoked and a successful LSP tool_result names the symbol
 
 A tool call counts only when its tool_result is not an error; invoking the tool
 alone is not enough.
@@ -303,8 +304,7 @@ def lsp_result_matches(result: RunResult, tool_use: dict[str, Any], args) -> boo
     tool_result = result.result_for(tool_use["id"])
     if tool_result.is_error:
         return False
-    wanted = [args.symbol] + ([args.file] if args.file else [])
-    return any(item in tool_result.text for item in wanted)
+    return args.symbol in tool_result.text
 
 
 def check_ctags_routing(args, plugin_root: Path) -> bool:
@@ -422,7 +422,7 @@ def check_lsp_raw(args, plugin_root: Path) -> tuple[bool | None, bool]:
 
 
 def check_lsp_routing(args, plugin_root: Path) -> bool:
-    prompt = f"帮我定位这个代码仓库里 {args.symbol} 的定义在哪个文件哪一行（参考文件 {args.file}），按 code-search skill 用 LSP 优先查询。"
+    prompt = f"帮我定位这个代码仓库里 {args.symbol} 的定义在哪个文件哪一行。"
     result = run_claude(
         prompt, Path(args.repo), plugin_root,
         allowed_tools=["Bash", "Read", "LSP", "Skill"],
@@ -437,13 +437,13 @@ def check_lsp_routing(args, plugin_root: Path) -> bool:
     print_lsp_calls(result)
     lsp_ok = any(lsp_result_matches(result, tu, args) for tu in result.lsp_uses())
     if skill_ok and lsp_ok:
-        report("lsp_routing", "PASS", "Skill code-search invoked; successful LSP tool_result names the symbol or file")
+        report("lsp_routing", "PASS", "Skill code-search invoked; successful LSP tool_result names the symbol")
         return True
     reasons = []
     if not skill_ok:
         reasons.append("Skill code-search not invoked")
     if not lsp_ok:
-        reasons.append("no successful LSP tool_result naming the symbol or file")
+        reasons.append("no successful LSP tool_result naming the symbol")
     report(
         "lsp_routing", "FAIL",
         f"{'; '.join(reasons)}; tools: {summarize_tools(result)}",
@@ -472,6 +472,9 @@ def main() -> int:
         help="fail instead of skip when the LSP tool is unavailable (requires --file)",
     )
     args = parser.parse_args()
+
+    if args.file and args.file.startswith("./"):
+        args.file = args.file[2:]
 
     if args.require_lsp and not args.file:
         parser.error("--require-lsp needs --file; the LSP checks cannot run without it")

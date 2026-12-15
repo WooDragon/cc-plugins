@@ -109,6 +109,14 @@ assert_silent() {
   assert_hit $'定位 "GetChannel" 定义在哪个文件\\哪一行\n第二行'
 }
 
+@test "positive: Chinese kind-word where-used question → nudge JSON" {
+  assert_hit "这个函数在哪里使用"
+}
+
+@test "positive: Chinese 找一下 with kind word, symbol and 定义 → nudge JSON" {
+  assert_hit "帮我找一下函数 GetChannel 的定义"
+}
+
 # ============================================================
 # Negative: non-code and definition-of-concept prompts
 # ============================================================
@@ -179,6 +187,62 @@ assert_silent() {
 @test "negative: restaurant search → silent" {
   local payload
   payload=$(make_payload "找一下附近的餐厅")
+  run --separate-stderr bash "$HOOK" <<< "$payload"
+  assert_silent
+}
+
+@test "negative: coupon where-used question → silent" {
+  local payload
+  payload=$(make_payload "这个优惠券在哪里使用")
+  run --separate-stderr bash "$HOOK" <<< "$payload"
+  assert_silent
+}
+
+@test "negative: card usability question → silent" {
+  local payload
+  payload=$(make_payload "这张卡在哪里可以使用")
+  run --separate-stderr bash "$HOOK" <<< "$payload"
+  assert_silent
+}
+
+@test "negative: formula usage-time question → silent" {
+  local payload
+  payload=$(make_payload "这个公式什么时候被用到")
+  run --separate-stderr bash "$HOOK" <<< "$payload"
+  assert_silent
+}
+
+@test "negative: non-code search phrasing → silent" {
+  local payload
+  payload=$(make_payload "搜一下如何实现财务自由")
+  run --separate-stderr bash "$HOOK" <<< "$payload"
+  assert_silent
+}
+
+@test "negative: English who-called non-match → silent" {
+  local payload
+  payload=$(make_payload "Who called me yesterday?")
+  run --separate-stderr bash "$HOOK" <<< "$payload"
+  assert_silent
+}
+
+@test "negative: function definition writing request → silent" {
+  local payload
+  payload=$(make_payload "帮我写一个函数定义")
+  run --separate-stderr bash "$HOOK" <<< "$payload"
+  assert_silent
+}
+
+@test "negative: human definition question → silent" {
+  local payload
+  payload=$(make_payload "人类的定义是什么")
+  run --separate-stderr bash "$HOOK" <<< "$payload"
+  assert_silent
+}
+
+@test "negative: concept-definition lookup phrasing → silent" {
+  local payload
+  payload=$(make_payload "帮我找一下这类概念的定义")
   run --separate-stderr bash "$HOOK" <<< "$payload"
   assert_silent
 }
