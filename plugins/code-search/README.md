@@ -45,7 +45,7 @@ The plugin bundles one skill (`skills/code-search/SKILL.md`) covering the tool d
 
 - `CODE_SEARCH_NUDGE=0` disables both non-blocking hints: the UserPromptSubmit search-intent nudge and the PostToolUse grep-head nudge.
 
-`scripts/ctags-def` requires Universal Ctags with the `json` output feature and `jq`; it exits 2 when either is missing or the feature is unavailable. Both scan modes pass `--links=no`, so symbolic links are not followed and nothing outside the scan root is indexed through a link.
+`scripts/ctags-def` requires Universal Ctags with the `json` output feature and `jq`; it exits 2 when either is missing or the feature is unavailable. Both scan modes pass `--links=no`, so symbolic links are not followed and nothing outside the scan root is indexed through a link. Both scan modes also pass `--guess-language-eagerly`, so scripts whose file name maps to no parser (such as extensionless scripts) are identified by content such as the shebang even without the executable bit; without it, Universal Ctags reads the shebang of executable files only.
 
 ## Testing
 

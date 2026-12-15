@@ -39,6 +39,7 @@ scripts/ctags-def '<symbol>' '<dir>'
 - 非仓库目录回退：`ctags -R .` 加回退模式专用的固定排除表 `.git`、`.claude`、`.agents`、`node_modules`、`dist`、`build`、`vendor`、`target`、`coverage` 与 `*.min.js`；这些目录和文件里的同名符号不会被搜到，需要时可回退 `grep -n`。
 - 两种模式都关闭 Markdown、HTML、JSON、AsciiDoc、Make、Yaml、XML 解析。
 - 两种模式都传 `--links=no`：不跟随符号链接，链接指向的目录外文件不会被索引。
+- 两种模式都传 `--guess-language-eagerly`：文件名未映射到解析器（如无扩展名）且没有可执行位的脚本，也会按 shebang 等内容识别解析；不传时 Universal Ctags 只对可执行文件检查 shebang，这类脚本会被漏掉。
 - 仓库内按 git 文件列表扫描：tracked 与未跟踪的新源码都会命中（未跟踪文件须未被忽略），已跟踪生成物也可能出现。
 - 退出码：0 有命中；1 未命中（stderr 说明未命中并列出排除项，提示回退 `grep -n`）；2 用法、目录、ctags/jq 环境或执行错误（stderr 说明原因）。
 - ctags 结果只是定位线索，应以 Read 核对当前源码为准。未命中时回退 `grep -n`。
