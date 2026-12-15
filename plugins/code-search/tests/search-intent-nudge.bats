@@ -144,6 +144,14 @@ assert_silent() {
     printf 'stale phrase 不要因一次空结果改用 rg still present\n' >&2
     return 1
   }
+  [[ "$ctx" != *"未成功前不要用"* ]] || {
+    printf 'stale phrase 未成功前不要用 still present: %s\n' "$ctx" >&2
+    return 1
+  }
+  [[ "$ctx" == *"ctags-def"* ]] || {
+    printf 'missing ctags-def fallback in injected context: %s\n' "$ctx" >&2
+    return 1
+  }
 }
 
 # ============================================================

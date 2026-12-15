@@ -74,7 +74,7 @@ caller、引用、字符串、配置值与日志可按文本搜索。文本结�
 
 **嵌套独立仓库（umbrella 根）**：目标文件被会话根 `.gitignore` 忽略、位于嵌套独立 git 仓库时，LSP 语义查询（`workspaceSymbol`/`findReferences`/`goToDefinition`/`goToImplementation`）重试后仍为空按 LSP 不可用处理（客户端会剔除被会话根 gitignore 的路径，空结果不证明不存在）。此时用以嵌套仓库根为路径参数的 `rg`：
 
-1. `git -C <命中文件所在目录> rev-parse --show-toplevel` 取嵌套仓库根；
+1. 命中文件取自 `scripts/ctags-def` 的输出（路径相对其所属仓库根，需拼上该根的绝对路径）；`git -C <命中文件所在目录> rev-parse --show-toplevel` 取嵌套仓库根；
 2. `rg -n -w '<符号>' '<嵌套仓库根>'`；命中规模未知时先用 `rg -c -w '<符号>' '<嵌套仓库根>'` 计数（沿用上文先计数规则）。
 
 不加 `--no-ignore`：嵌套仓库自身的 ignore 规则已挡住 `node_modules` 等，加了反而引入噪声；不需要 `-g` 排除项。以 umbrella 根作为路径时仍会跳过被该根 `.gitignore` 忽略的子目录（例如 `personal-infra/`），须指向嵌套仓库根。边界：只覆盖该一个嵌套仓库，跨仓库需对每个根各跑一次；文本命中不等于语义引用，答复中需说明。

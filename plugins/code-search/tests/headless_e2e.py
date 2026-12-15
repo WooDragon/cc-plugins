@@ -17,8 +17,9 @@ Checks:
   4) lsp_routing (with --file, when LSP is available) — neutral prompt; Skill
      invoked and a successful LSP tool_result names the symbol
   5) umbrella_fallback (with --file ignored by the --repo git root) — replaces
-     lsp_routing; Skill invoked and a successful LSP or ctags-def tool_result
-     names the symbol (ctags-def also names the file)
+     lsp_routing; Skill invoked and a successful ctags-def tool_result names both
+     the symbol and the --file path relative to --repo (LSP results are not used:
+     the client drops results for paths ignored by the session root)
 
 A tool call counts only when its tool_result is not an error; invoking the tool
 alone is not enough.
@@ -31,7 +32,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -470,19 +470,10 @@ def umbrella_ctags_result_ok(tool_result: ToolResult, args) -> bool:
     if tool_result.is_error:
         return False
     text = tool_result.text
-    if args.symbol not in text:
+    # args.file is repo-relative after main() normalizes it, matching ctags-def output
+    if args.symbol not in text or args.file not in text:
         return False
-    if any(marker in text for marker in CTAGS_FAILURE_MARKERS):
-        return False
-    if not args.file:
-        return True
-    target = Path(args.file).resolve()
-    candidates = {str(args.file), str(target), target.name}
-    try:
-        candidates.add(str(target.relative_to(Path(args.repo).resolve())))
-    except ValueError:
-        pass
-    return any(candidate in text for candidate in candidates if candidate)
+    return not any(marker in text for marker in CTAGS_FAILURE_MARKERS)
 
 
 def check_umbrella_fallback(args, plugin_root: Path) -> bool:
@@ -499,7 +490,6 @@ def check_umbrella_fallback(args, plugin_root: Path) -> bool:
         return False
     print(f"  init model: {init_event_model(result) or args.model}")
     skill_ok = bool(result.skill_uses())
-    lsp_ok = any(lsp_result_matches(result, tu, args) for tu in result.lsp_uses())
     calls = ctags_plugin_calls(result)
     ctags_ok = any(
         umbrella_ctags_result_ok(result.result_for(tu["id"]), args) for tu in calls
@@ -515,17 +505,19 @@ def check_umbrella_fallback(args, plugin_root: Path) -> bool:
                 print(f"    {line}")
         else:
             print("    (empty)")
-    if skill_ok and (lsp_ok or ctags_ok):
+    if skill_ok and ctags_ok:
         report(
             "umbrella_fallback", "PASS",
-            "Skill code-search invoked; successful LSP or ctags-def result names the symbol",
+            "Skill code-search invoked; successful ctags-def result names the symbol and --file path",
         )
         return True
     reasons = []
     if not skill_ok:
         reasons.append("Skill code-search not invoked")
-    if not lsp_ok and not ctags_ok:
-        reasons.append("no successful LSP result naming the symbol and no successful ctags-def result naming the symbol and file")
+    if not calls:
+        reasons.append("no Bash call to plugin scripts/ctags-def")
+    elif not ctags_ok:
+        reasons.append("no successful ctags-def result naming the symbol and --file path")
     report(
         "umbrella_fallback", "FAIL",
         f"{'; '.join(reasons)}; tools: {summarize_tools(result)}",
@@ -571,15 +563,14 @@ def main() -> int:
     if args.file:
         candidate = (repo / args.file).resolve()
         try:
-            candidate.relative_to(repo)
+            relative = candidate.relative_to(repo)
         except ValueError:
             print(f"error: --file escapes --repo: {args.file}", file=sys.stderr)
             return 2
         if not candidate.is_file():
             print(f"error: --file not found in repo: {args.file}", file=sys.stderr)
             return 2
-        if os.path.isabs(args.file):
-            args.file = os.path.relpath(args.file, repo)
+        args.file = relative.as_posix()
 
     plugin_root = Path(__file__).resolve().parents[1]
     print(f"model: {args.model}")

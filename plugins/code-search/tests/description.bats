@@ -260,10 +260,11 @@ from pathlib import Path
 import sys
 
 text = Path(sys.argv[1]).read_text(encoding="utf-8")
-assert "重试后仍为空" in text, "missing retry-then-empty fallback rule"
+section1 = text.split("## §1", 1)[1].split("\n## §2", 1)[0]
+assert "重试后仍为空" in section1, "§1 missing retry-then-empty LSP fallback rule"
 section4 = text.split("## §4", 1)[1].split("\n## §5", 1)[0]
 assert "嵌套仓库根" in section4, "§4 missing nested repository root rg template"
-assert "--no-ignore" in section4, "§4 missing why --no-ignore is not used"
+assert "不加 `--no-ignore`：嵌套仓库自身的 ignore 规则已挡住 `node_modules` 等，加了反而引入噪声；不需要 `-g` 排除项。" in section4, "§4 missing --no-ignore rationale sentence"
 PY
   [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
 }
