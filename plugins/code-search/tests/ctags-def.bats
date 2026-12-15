@@ -1,5 +1,7 @@
 #!/usr/bin/env bats
 
+bats_require_minimum_version 1.5.0
+
 HELPER_PATH="$BATS_TEST_DIRNAME/../skills/code-search/scripts/ctags-def"
 
 require_universal_ctags() {
@@ -261,4 +263,131 @@ EOF
   run env PATH="$fake" "$BASH" "$HELPER_PATH" FindThing "$REPO"
   [ "$status" -eq 2 ]
   [[ "$output" == *"jq"* ]]
+}
+
+@test "Given a parent repo ignoring an independent nested repo, ctags-def scans the nested repo" {
+  require_universal_ctags
+  printf 'child/\n' >> "$REPO/.gitignore"
+  mkdir -p "$REPO/child/src"
+  printf 'export function zzNested() {}\n' > "$REPO/child/src/a.ts"
+  git -C "$REPO/child" init -q
+  run "$HELPER_PATH" zzNested "$REPO"
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
+  [ "$output" = "child/src/a.ts:1 function zzNested" ]
+}
+
+@test "Given an untracked independent nested repo, ctags-def scans the nested repo" {
+  require_universal_ctags
+  mkdir -p "$REPO/child/src"
+  printf 'export function zzNested() {}\n' > "$REPO/child/src/a.ts"
+  git -C "$REPO/child" init -q
+  run "$HELPER_PATH" zzNested "$REPO"
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
+  [ "$output" = "child/src/a.ts:1 function zzNested" ]
+}
+
+@test "Given an ignored .venv containing an independent repo below it, ctags-def does not scan it" {
+  require_universal_ctags
+  printf '.venv/\n' >> "$REPO/.gitignore"
+  mkdir -p "$REPO/.venv/lib/pkg"
+  printf 'export function zzVenv() {}\n' > "$REPO/.venv/lib/pkg/a.ts"
+  git -C "$REPO/.venv/lib/pkg" init -q
+  run "$HELPER_PATH" zzVenv "$REPO"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"未命中"* ]]
+}
+
+@test "Given two-level nested independent repos, ctags-def returns the prefixed path" {
+  require_universal_ctags
+  printf 'a/\n' >> "$REPO/.gitignore"
+  mkdir -p "$REPO/a/b"
+  printf 'b/\n' > "$REPO/a/.gitignore"
+  git -C "$REPO/a" init -q
+  printf 'func zzDeep() {}\n' > "$REPO/a/b/x.go"
+  git -C "$REPO/a/b" init -q
+  run "$HELPER_PATH" zzDeep "$REPO"
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
+  [ "$output" = "a/b/x.go:1 func zzDeep" ]
+}
+
+@test "Given a nested repo whose own .gitignore ignores a directory, ctags-def respects it" {
+  require_universal_ctags
+  printf 'child/\n' >> "$REPO/.gitignore"
+  mkdir -p "$REPO/child/src" "$REPO/child/build"
+  printf 'build/\n' > "$REPO/child/.gitignore"
+  printf 'export function zzBuild() {}\n' > "$REPO/child/build/x.ts"
+  printf 'export function zzKept() {}\n' > "$REPO/child/src/a.ts"
+  git -C "$REPO/child" init -q
+  run "$HELPER_PATH" zzBuild "$REPO"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"未命中"* ]]
+  run "$HELPER_PATH" zzKept "$REPO"
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
+  [ "$output" = "child/src/a.ts:1 function zzKept" ]
+}
+
+@test "Given a git worktree inside the parent repo, ctags-def scans the symbol once" {
+  require_universal_ctags
+  printf 'export function zzWorktree() {}\n' > "$REPO/src/wt.ts"
+  git -C "$REPO" add -A
+  git -C "$REPO" -c user.name=test -c user.email=test@example.com commit -qm wt
+  git -C "$REPO" worktree add -q "$REPO/wt" HEAD
+  run "$HELPER_PATH" zzWorktree "$REPO"
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
+  [ "$output" = "src/wt.ts:1 function zzWorktree" ]
+}
+
+@test "Given a symlink to an outside independent repo, ctags-def does not scan it" {
+  require_universal_ctags
+  local ext="$BATS_TEST_TMPDIR/ext-nested"
+  mkdir -p "$ext/src"
+  printf 'export function zzLinked() {}\n' > "$ext/src/a.ts"
+  git -C "$ext" init -q
+  ln -s "$ext" "$REPO/linked"
+  run "$HELPER_PATH" zzLinked "$REPO"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"未命中"* ]]
+}
+
+@test "Given a nested repo with a broken .git file, ctags-def warns and returns parent results" {
+  require_universal_ctags
+  printf 'broken/\n' >> "$REPO/.gitignore"
+  mkdir -p "$REPO/broken/src"
+  printf 'gitdir: %s\n' "$BATS_TEST_TMPDIR/nonexistent" > "$REPO/broken/.git"
+  printf 'func FindThing() {}\n' > "$REPO/broken/src/a.go"
+  run --separate-stderr "$HELPER_PATH" FindThing "$REPO"
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
+  [ "$output" = "src/a.go:1 func FindThing" ]
+  [[ "$stderr" == *"跳过无法读取的嵌套仓库: broken"* ]]
+}
+
+@test "Given nested repos with spaces and non-ASCII names, ctags-def keeps prefixed paths" {
+  require_universal_ctags
+  mkdir -p "$REPO/my child/src" "$REPO/子仓/src"
+  printf 'export function zzPfx() {}\n' > "$REPO/my child/src/a.ts"
+  printf 'export function zzPfx() {}\n' > "$REPO/子仓/src/a.ts"
+  git -C "$REPO/my child" init -q
+  git -C "$REPO/子仓" init -q
+  run "$HELPER_PATH" zzPfx "$REPO"
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
+  [ "$output" = $'my child/src/a.ts:1 function zzPfx\n子仓/src/a.ts:1 function zzPfx' ]
+}
+
+@test "Given DIR inside a nested repo, ctags-def scans only that nested repo" {
+  require_universal_ctags
+  printf 'child/\n' >> "$REPO/.gitignore"
+  mkdir -p "$REPO/child/src"
+  printf 'func FindThing() {}\n' > "$REPO/child/src/a.go"
+  git -C "$REPO/child" init -q
+  run "$HELPER_PATH" FindThing "$REPO/child/src"
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
+  [ "$output" = "src/a.go:1 func FindThing" ]
+}
+
+@test "Given a gitlink entry in the parent index, ctags-def still returns matches" {
+  require_universal_ctags
+  git -C "$REPO" update-index --add --cacheinfo 160000,0123456789abcdef0123456789abcdef01234567,sub
+  run "$HELPER_PATH" FindThing "$REPO"
+  [ "$status" -ne 2 ]
+  [ "$output" = "src/a.go:1 func FindThing" ]
 }

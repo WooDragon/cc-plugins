@@ -273,7 +273,7 @@ Claude Code auto-memory 子树使用根路径上下文精确排除；行为边�
 | caller / 引用候选 / 纯文本 | **grep**，再核对源码 |
 | 精确类型与多态关系 | **LSP/SCIP** |
 
-`scripts/ctags-def` 依赖 Universal Ctags 与 `jq`，两种模式均传 `--links=no`，不跟随符号链接，并传 `--guess-language-eagerly`，使文件名未映射到解析器且无可执行位的脚本（如无扩展名脚本）也能按 shebang 等内容识别解析。工具示例、文件范围与结果边界由 skill 正文定义。ctags 结果只是定位线索，当前源码是真源；未命中回退 grep；仓库内扫描范围为 git 文件列表（tracked 与未被 .gitignore 忽略的未跟踪文件，由 git 忽略规则决定范围），非仓库目录回退使用固定排除表（.git、.claude、.agents、node_modules、dist、build、vendor、target、coverage、*.min.js），排除目录（.claude、.agents 等）在回退模式下不会被搜到；目录参数只用于定位所属 git 仓库，不收窄扫描范围；局部或截断结果不代表完整清单。触发靠 description 语义匹配 + UserPromptSubmit 检索意图非阻断提示 hook（条件触发，仅在模型选工具前注入提示）+ PostToolUse grep-head 提示 hook，均可由 CODE_SEARCH_NUDGE=0 关闭。
+`scripts/ctags-def` 依赖 Universal Ctags 与 `jq`，两种模式均传 `--links=no`，不跟随符号链接，并传 `--guess-language-eagerly`，使文件名未映射到解析器且无可执行位的脚本（如无扩展名脚本）也能按 shebang 等内容识别解析。工具示例、文件范围与结果边界由 skill 正文定义。ctags 结果只是定位线索，当前源码是真源；未命中回退 grep；仓库内扫描范围为 git 文件列表（tracked 与未被 .gitignore 忽略的未跟踪文件，由 git 忽略规则决定范围；被父仓库忽略或未跟踪的嵌套独立 git 仓库按自身 git 文件列表纳入，路径带目录前缀），非仓库目录回退使用固定排除表（.git、.claude、.agents、node_modules、dist、build、vendor、target、coverage、*.min.js），排除目录（.claude、.agents 等）在回退模式下不会被搜到；目录参数只用于定位所属 git 仓库，不收窄扫描范围；局部或截断结果不代表完整清单。触发靠 description 语义匹配 + UserPromptSubmit 检索意图非阻断提示 hook（条件触发，仅在模型选工具前注入提示）+ PostToolUse grep-head 提示 hook，均可由 CODE_SEARCH_NUDGE=0 关闭。
 
 ### Plugin vs Skill
 

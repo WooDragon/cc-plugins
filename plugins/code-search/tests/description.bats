@@ -256,8 +256,8 @@ PY
 
 @test "Given packaged guidance, versions and short-path descriptions stay synchronized" {
   local marketplace="$BATS_TEST_DIRNAME/../../../.claude-plugin/marketplace.json"
-  [ "$(jq -r '.version' "$PLUGIN_PATH")" = "1.2.1" ]
-  [ "$(jq -r '.plugins[] | select(.name == "code-search") | .version' "$marketplace")" = "1.2.1" ]
+  [ "$(jq -r '.version' "$PLUGIN_PATH")" = "1.2.2" ]
+  [ "$(jq -r '.plugins[] | select(.name == "code-search") | .version' "$marketplace")" = "1.2.2" ]
   [ "$(jq -r '.description' "$PLUGIN_PATH")" = "$(jq -r '.plugins[] | select(.name == "code-search") | .description' "$marketplace")" ]
   [[ "$(jq -r '.description' "$PLUGIN_PATH")" == *"ctags definition lookup"* ]]
   run python3 - "$BATS_TEST_DIRNAME/../README.md" "$BATS_TEST_DIRNAME/../../../CLAUDE.md" <<'PY'

@@ -1,7 +1,7 @@
 {
   "name": "code-search",
   "description": "Code search & symbol navigation — local text lookup, ctags definition lookup over git file lists with disambiguation, AST matching, and non-blocking LSP-first hints",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "author": { "name": "WooDragon" },
   "skills": ["./skills/code-search"]
 }
