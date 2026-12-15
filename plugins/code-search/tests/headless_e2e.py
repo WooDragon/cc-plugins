@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -577,6 +578,8 @@ def main() -> int:
         if not candidate.is_file():
             print(f"error: --file not found in repo: {args.file}", file=sys.stderr)
             return 2
+        if os.path.isabs(args.file):
+            args.file = os.path.relpath(args.file, repo)
 
     plugin_root = Path(__file__).resolve().parents[1]
     print(f"model: {args.model}")
