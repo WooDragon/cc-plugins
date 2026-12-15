@@ -9,7 +9,7 @@ WooDragon 的 Claude Code 插件 + 技能包 marketplace。
 | Plugin | plan-review | 对抗性审阅（Gemini/Claude/Codex）+ `second-opinion.sh` 通用第二意见驱动（插件外可调用） |
 | Plugin | ppt-press（4 skills） | PPT 全生命周期（init/create/deploy/manage） |
 | Plugin | doc-gate（2 skills + 2 hooks + 4 tools） | 文档入口判据注入 + 出口工作树一致性检查 |
-| Plugin | code-search（1 skill） | 代码搜索与符号导航方法论（纯 skill，零 hook） |
+| Plugin | code-search（1 skill + 2 hooks） | 代码搜索与符号导航方法论；触发靠 description 语义匹配 + UserPromptSubmit 检索意图非阻断提示 hook + PostToolUse grep-head 提示 hook（CODE_SEARCH_NUDGE=0 关闭） |
 | Plugin | github-collab（1 skill） | 管理者 / 协作者两条 GitHub 协作工作流；纯 skill，零 hook |
 | Plugin | deep-research（1 skill + 4 agents + 1 hook） | 7-Stage 深度研究管线 + 多模型采集引擎 + 引用验证门禁 |
 | Plugin | guardrails（2 hooks） | 代码规模提示（信息性）+ git push 防手滑（拦截误推 main/master，非防绕过安全边界） |
@@ -103,10 +103,13 @@ plugins/
         SKILL.md
       ppt-manage/                # 检索管理
         SKILL.md
-  code-search/                   # 代码搜索方法论插件（纯 skill，零 hook）
-    .claude-plugin/plugin.json   # 插件元数据（纯 skill）
+  code-search/                   # 代码搜索方法论插件（skill + 两个非阻断提示 hook：UserPromptSubmit 检索意图 + PostToolUse grep-head，CODE_SEARCH_NUDGE=0 关闭）
+    .claude-plugin/plugin.json   # 插件元数据（skill 为主，附 UserPromptSubmit 检索意图 + PostToolUse grep-head 两个非阻断提示 hook）
+    hooks/                       # hooks.json + search-intent-nudge.sh（UserPromptSubmit 检索意图）+ grep-head-nudge.sh（PostToolUse grep-head）
     skills/
       code-search/SKILL.md       # 工具决策树 + 按意图策略 + 组合技巧 + 上下文经济
+      code-search/scripts/ctags-def  # 符号定义定位（Universal Ctags JSON + jq；仓库内按 git 文件列表，不跟随符号链接）
+    tests/                       # bats 测试 + headless_e2e.py（claude -p 预发布 e2e，由主会话运行）
     README.md                    # 面向安装者说明
   github-collab/                 # GitHub 协作工作流插件（纯 skill，零 hook）
     .claude-plugin/plugin.json   # 插件元数据（纯 skill）
@@ -205,6 +208,7 @@ plugins/
 | pr-review | `GROK_MODEL`、`GROK_EFFORT`、`CLAUDE_REVIEW_MODEL`、`CLAUDE_REVIEW_EFFORT`、`CLAUDE_REVIEW_BASE_URL`、`CLAUDE_REVIEW_API_KEY_FILE`、`PR_REVIEW_BACKEND`、`XDG_STATE_HOME`（session 落盘根） | [plugins/pr-review/README.md](plugins/pr-review/README.md#environment-variables) |
 | dispatch-contract | `ALLOW_UNMARKED_FINAL`、`ALLOW_BACKGROUND_DISPATCH`、`ALLOW_NO_RULES_INJECT`、`CLAUDE_CODE_FORK_SUBAGENT`、`ALLOW_DISPATCH_CAPABILITY_MISMATCH`、`ALLOW_UNMANAGED_TEAMMATE`、`CLAUDE_AUTO_BACKGROUND_TASKS` | [plugins/dispatch-contract/README.md](plugins/dispatch-contract/README.md#environment-variables) |
 | brain-route | `BRAIN_ROUTE_*`、`SECOND_BRAIN_URL`、`SECOND_BRAIN_TOKEN` | [plugins/brain-route/README.md](plugins/brain-route/README.md#environment-variables) |
+| code-search | `CODE_SEARCH_NUDGE` | [plugins/code-search/README.md](plugins/code-search/README.md#environment-variables) |
 
 敏感变量（如 `REVIEW_API_KEY`）配置在 `~/.claude/settings.json` 的 `"env"` 字段中。Claude Code 启动时自动注入到所有 hook 进程环境，无需污染 shell profile。`~/.claude/settings.local.json` 不是合法的用户级配置路径，env 字段在此处不生效。
 
@@ -257,16 +261,19 @@ Claude Code auto-memory 子树使用根路径上下文精确排除；行为边�
 
 `code-search` skill 按已知信息与检索意图选择工具：
 
+会话有 LSP 工具且语言为 Go/TS/TSX 时，定义、引用与调用点优先 LSP；否则按下表用 ctags/grep 兜底。
+
 | 意图 | 工具 |
 |------|------|
+| 会话有 LSP 工具且语言为 Go/TS/TSX，查定义、引用或调用点 | **LSP** 优先（`workspaceSymbol` / `documentSymbol` / `goToDefinition` / `findReferences`）；LSP 不可用时回退 **scripts/ctags-def** 与 grep |
 | 已知文件和准确名称的局部定位 | **grep**，再局部 Read；无需先建索引 |
-| 文件未知、符号名确定的一次定义查询 | 按模块/路径线索缩范围，必要时文本筛候选文件，再用 **ctags + readtags** |
-| 定义消歧 / 反复跨文件导航 | **ctags + readtags**，索引候选范围并按需复用 |
+| 文件未知、符号名确定的一次定义查询 | **scripts/ctags-def**（每次现扫：仓库内按 git 文件列表，非仓库回退固定排除表；精确匹配 tag 名） |
+| 定义消歧 / 反复跨文件导航 | **scripts/ctags-def**，不写 tags 或缓存文件 |
 | AST 结构匹配（import / 调用形态 / JSX 节点 / try-catch） | **ast-grep** |
 | caller / 引用候选 / 纯文本 | **grep**，再核对源码 |
 | 精确类型与多态关系 | **LSP/SCIP** |
 
-工具示例、文件范围与结果边界由 skill 正文定义。索引是定位线索，当前源码是真源；局部或截断结果不代表完整清单。触发靠 description 语义匹配，不用 hook。
+`scripts/ctags-def` 依赖 Universal Ctags 与 `jq`，两种模式均传 `--links=no`，不跟随符号链接。工具示例、文件范围与结果边界由 skill 正文定义。ctags 结果只是定位线索，当前源码是真源；未命中回退 grep；仓库内扫描范围为 git 文件列表（tracked 与未被 .gitignore 忽略的未跟踪文件，由 git 忽略规则决定范围），非仓库目录回退使用固定排除表（.git、.claude、.agents、node_modules、dist、build、vendor、target、coverage、*.min.js），排除目录（.claude、.agents 等）在回退模式下不会被搜到；目录参数只用于定位所属 git 仓库，不收窄扫描范围；局部或截断结果不代表完整清单。触发靠 description 语义匹配 + UserPromptSubmit 检索意图非阻断提示 hook（条件触发，仅在模型选工具前注入提示）+ PostToolUse grep-head 提示 hook，均可由 CODE_SEARCH_NUDGE=0 关闭。
 
 ### Plugin vs Skill
 

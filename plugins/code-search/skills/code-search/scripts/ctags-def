@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Locate symbol definitions with Universal Ctags JSON tag output (parsed by jq).
+# Usage: ctags-def SYMBOL [DIR]
+set -u
+
+usage() {
+  printf 'usage: ctags-def SYMBOL [DIR]\n' >&2
+  exit 2
+}
+
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+  usage
+fi
+
+symbol="$1"
+dir="${2:-.}"
+
+if [ ! -d "$dir" ]; then
+  printf 'ctags-def: 目录不存在: %s\n' "$dir" >&2
+  exit 2
+fi
+
+if ! command -v ctags >/dev/null 2>&1; then
+  printf 'ctags-def: 未找到 ctags；需要 Universal Ctags\n' >&2
+  exit 2
+fi
+
+if ! ctags --version 2>/dev/null | head -n 1 | grep -q '^Universal Ctags'; then
+  printf 'ctags-def: ctags 不是 Universal Ctags；请安装 universal-ctags\n' >&2
+  exit 2
+fi
+
+if ! command -v jq >/dev/null 2>&1; then
+  printf 'ctags-def: 未找到 jq；需要 jq\n' >&2
+  exit 2
+fi
+
+if ! ctags --list-features 2>/dev/null | awk '{print $1}' | grep -qx json; then
+  printf 'ctags-def: ctags 未启用 JSON 输出支持（缺少 json feature）\n' >&2
+  exit 2
+fi
+
+dir_abs="$(cd "$dir" && pwd -P)" || exit 2
+
+# Keep only exact tag-name matches: path:line kind name
+format_matches() {
+  jq -r --arg sym "$symbol" '
+    select(._type == "tag" and .name == $sym)
+    | "\(.path | sub("^\\./"; "")):\(.line) \(.kind) \(.name)"
+  '
+}
+
+set -o pipefail
+# Both modes pass --links=no: a symlink never indexes files outside the scan root.
+if root="$(git -C "$dir_abs" rev-parse --show-toplevel 2>/dev/null)"; then
+  # Inside a git repository: scan git's file list (tracked + untracked, not ignored)
+  # from the repository root. DIR only locates the repository; it does not narrow
+  # the scan. No --exclude here: git ignore rules decide the scope.
+  # core.quotePath=false keeps non-ASCII paths unquoted for ctags -L.
+  matches="$(
+    cd "$root" || exit 2
+    git -c core.quotePath=false ls-files -co --exclude-standard 2>/dev/null |
+      ctags -L - -f - --sort=no --output-format=json --fields=+n --links=no \
+        --languages=-Markdown,-HTML,-JSON,-AsciiDoc,-Make,-Yaml,-XML \
+        --langmap=TypeScript:+.tsx 2>/dev/null |
+      format_matches
+  )"
+  status=$?
+else
+  # Outside a git repository: fall back to recursive scan with the fixed exclude list.
+  root="$dir_abs"
+  matches="$(
+    (cd "$root" && ctags -R -f - --sort=no --output-format=json --fields=+n --links=no \
+      --languages=-Markdown,-HTML,-JSON,-AsciiDoc,-Make,-Yaml,-XML \
+      --langmap=TypeScript:+.tsx \
+      --exclude=.git \
+      --exclude=.claude \
+      --exclude=.agents \
+      --exclude=node_modules \
+      --exclude=dist \
+      --exclude=build \
+      --exclude=vendor \
+      --exclude=target \
+      --exclude=coverage \
+      --exclude='*.min.js' \
+      . 2>/dev/null) |
+      format_matches
+  )"
+  status=$?
+fi
+set +o pipefail
+
+if [ "$status" -ne 0 ]; then
+  printf 'ctags-def: 扫描执行失败 (exit %s)\n' "$status" >&2
+  exit 2
+fi
+
+if [ -n "$matches" ]; then
+  printf '%s\n' "$matches"
+  exit 0
+fi
+
+printf '未命中：未找到符号 %s 的定义\n' "$symbol" >&2
+printf '仓库内扫描范围：git 文件列表（tracked 与未被 .gitignore 忽略的未跟踪文件）\n' >&2
+printf '非仓库回退排除项：.git .claude .agents node_modules dist build vendor target coverage *.min.js\n' >&2
+printf '可用 grep -n 回退搜索\n' >&2
+exit 1
