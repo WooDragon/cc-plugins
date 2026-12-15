@@ -30,7 +30,7 @@ _main() {
 
   grep -Eiq -- "$pattern" <<< "$prompt" || return
 
-  msg='代码检索强制约定：若本会话尚未加载 code-search skill，在执行任何搜索（grep/rg/find/ctags/LSP/Read）之前必须先调用 Skill code-search:code-search 并按其决策表选工具。会话有 LSP 工具且目标为 Go/TS/TSX 时，定义/引用/调用点必须先用 LSP 工具（未成功前不要用 rg/grep/ctags-def 代替）；其中 TS/TSX 先用 documentSymbol 对任一已存在文件预热（结果为空或只列该文件符号都属正常，不要据此停止），再调用 workspaceSymbol（query 为符号名，filePath/line/character 必填，同一 filePath）；仍为空再重试一次，不要因一次空结果改用 rg。没有 LSP 工具、语言不支持或 LSP 不可用时，定义用 code-search 的 scripts/ctags-def <符号> <仓库> 兜底。文本搜索用 Bash rg/grep，先计数再分批。'
+  msg='代码检索强制约定：若本会话尚未加载 code-search skill，在执行任何搜索（grep/rg/find/ctags/LSP/Read）之前必须先调用 Skill code-search:code-search 并按其决策表选工具。会话有 LSP 工具且目标为 Go/TS/TSX 时，定义/引用/调用点先用 LSP 工具；TS/TSX 先用 documentSymbol 对任一已存在文件预热（结果为空或只列该文件符号都属正常，不要据此停止），再调用 workspaceSymbol（query 为符号名，filePath/line/character 必填，同一 filePath）；仍为空再重试一次，重试后仍为空按 LSP 不可用处理（客户端会剔除被会话根 gitignore 的路径，空结果不证明不存在）：定义回退 code-search 的 scripts/ctags-def <符号> <仓库>，引用与调用点用以嵌套仓库根为路径的 rg（见 SKILL §4）。没有 LSP 工具、语言不支持或 LSP 不可用时同样兜底。文本搜索用 Bash rg/grep，先计数再分批。'
   msg_json=$(printf '%s' "$msg" | jq -Rs .) || return
   printf '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":%s}}' "$msg_json"
 }

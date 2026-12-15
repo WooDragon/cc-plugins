@@ -261,11 +261,11 @@ Claude Code auto-memory 子树使用根路径上下文精确排除；行为边�
 
 `code-search` skill 按已知信息与检索意图选择工具：
 
-会话有 LSP 工具且语言为 Go/TS/TSX 时，定义、引用与调用点优先 LSP；否则按下表用 ctags/grep 兜底。
+会话有 LSP 工具且语言为 Go/TS/TSX 时，定义、引用与调用点优先 LSP；LSP 语义查询（`workspaceSymbol`/`findReferences`/`goToDefinition`/`goToImplementation`）重试后仍为空按 LSP 不可用处理（客户端会剔除被会话根 gitignore 的路径），否则按下表用 ctags/grep 兜底。
 
 | 意图 | 工具 |
 |------|------|
-| 会话有 LSP 工具且语言为 Go/TS/TSX，查定义、引用或调用点 | **LSP** 优先（`workspaceSymbol` / `documentSymbol` / `goToDefinition` / `findReferences`）；LSP 不可用时回退 **scripts/ctags-def** 与 grep |
+| 会话有 LSP 工具且语言为 Go/TS/TSX，查定义、引用或调用点 | **LSP** 优先（`workspaceSymbol` / `documentSymbol` / `goToDefinition` / `findReferences`）；语义查询重试后仍为空或 LSP 不可用时回退 **scripts/ctags-def**（定义）与以嵌套仓库根为路径的 rg（引用、调用点） |
 | 已知文件和准确名称的局部定位 | **grep**，再局部 Read；无需先建索引 |
 | 文件未知、符号名确定的一次定义查询 | **scripts/ctags-def**（每次现扫：仓库内按 git 文件列表，非仓库回退固定排除表；精确匹配 tag 名） |
 | 定义消歧 / 反复跨文件导航 | **scripts/ctags-def**，不写 tags 或缓存文件 |
@@ -273,7 +273,7 @@ Claude Code auto-memory 子树使用根路径上下文精确排除；行为边�
 | caller / 引用候选 / 纯文本 | **grep**，再核对源码 |
 | 精确类型与多态关系 | **LSP/SCIP** |
 
-`scripts/ctags-def` 依赖 Universal Ctags 与 `jq`，两种模式均传 `--links=no`，不跟随符号链接，并传 `--guess-language-eagerly`，使文件名未映射到解析器且无可执行位的脚本（如无扩展名脚本）也能按 shebang 等内容识别解析。工具示例、文件范围与结果边界由 skill 正文定义。ctags 结果只是定位线索，当前源码是真源；未命中回退 grep；仓库内扫描范围为 git 文件列表（tracked 与未被 .gitignore 忽略的未跟踪文件，由 git 忽略规则决定范围；被忽略且不是仓库根的目录（如 .venv/）不会被搜到；被父仓库忽略或未跟踪的嵌套独立 git 仓库按自身 git 文件列表纳入，路径带目录前缀），非仓库目录回退使用固定排除表（.git、.claude、.agents、node_modules、dist、build、vendor、target、coverage、*.min.js），排除目录（.claude、.agents 等）在回退模式下不会被搜到；目录参数只用于定位所属 git 仓库，不收窄扫描范围；局部或截断结果不代表完整清单。触发靠 description 语义匹配 + UserPromptSubmit 检索意图非阻断提示 hook（条件触发，仅在模型选工具前注入提示）+ PostToolUse grep-head 提示 hook，均可由 CODE_SEARCH_NUDGE=0 关闭。
+`scripts/ctags-def` 依赖 Universal Ctags 与 `jq`，两种模式均传 `--links=no`，不跟随符号链接，并传 `--guess-language-eagerly`，使文件名未映射到解析器且无可执行位的脚本（如无扩展名脚本）也能按 shebang 等内容识别解析。工具示例、文件范围与结果边界由 skill 正文定义。ctags 结果只是定位线索，当前源码是真源；未命中回退 grep；LSP 语义查询重试后仍为空时，定义回退 ctags-def，引用与调用点回退以嵌套仓库根为路径的 rg；仓库内扫描范围为 git 文件列表（tracked 与未被 .gitignore 忽略的未跟踪文件，由 git 忽略规则决定范围；被忽略且不是仓库根的目录（如 .venv/）不会被搜到；被父仓库忽略或未跟踪的嵌套独立 git 仓库按自身 git 文件列表纳入，路径带目录前缀），非仓库目录回退使用固定排除表（.git、.claude、.agents、node_modules、dist、build、vendor、target、coverage、*.min.js），排除目录（.claude、.agents 等）在回退模式下不会被搜到；目录参数只用于定位所属 git 仓库，不收窄扫描范围；局部或截断结果不代表完整清单。触发靠 description 语义匹配 + UserPromptSubmit 检索意图非阻断提示 hook（条件触发，仅在模型选工具前注入提示）+ PostToolUse grep-head 提示 hook，均可由 CODE_SEARCH_NUDGE=0 关闭。
 
 ### Plugin vs Skill
 

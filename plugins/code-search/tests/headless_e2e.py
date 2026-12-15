@@ -16,6 +16,9 @@ Checks:
   3) lsp_raw (with --file) — direct LSP documentSymbol call succeeds
   4) lsp_routing (with --file, when LSP is available) — neutral prompt; Skill
      invoked and a successful LSP tool_result names the symbol
+  5) umbrella_fallback (with --file ignored by the --repo git root) — replaces
+     lsp_routing; Skill invoked and a successful LSP or ctags-def tool_result
+     names the symbol (ctags-def also names the file)
 
 A tool call counts only when its tool_result is not an error; invoking the tool
 alone is not enough.
@@ -35,6 +38,7 @@ from pathlib import Path
 from typing import Any
 
 TIMEOUT_SECONDS = 300
+DEFAULT_MODEL = "claude-sonnet-5-5"
 CTAGS_SCRIPT_PATH = "skills/code-search/scripts/ctags-def"
 CTAGS_FAILURE_MARKERS = ("未命中", "扫描执行失败", "usage:")
 STDERR_TAIL_CHARS = 600
@@ -452,6 +456,83 @@ def check_lsp_routing(args, plugin_root: Path) -> bool:
     return False
 
 
+def init_event_model(result: RunResult) -> str:
+    for event in result.events:
+        if event.get("type") == "system" and event.get("subtype") == "init":
+            model = event.get("model")
+            if isinstance(model, str) and model:
+                return model
+    return ""
+
+
+def umbrella_ctags_result_ok(tool_result: ToolResult, args) -> bool:
+    if tool_result.is_error:
+        return False
+    text = tool_result.text
+    if args.symbol not in text:
+        return False
+    if any(marker in text for marker in CTAGS_FAILURE_MARKERS):
+        return False
+    if not args.file:
+        return True
+    target = Path(args.file).resolve()
+    candidates = {str(args.file), str(target), target.name}
+    try:
+        candidates.add(str(target.relative_to(Path(args.repo).resolve())))
+    except ValueError:
+        pass
+    return any(candidate in text for candidate in candidates if candidate)
+
+
+def check_umbrella_fallback(args, plugin_root: Path) -> bool:
+    prompt = f"帮我定位这个代码仓库里 {args.symbol} 的定义在哪个文件哪一行。"
+    result = run_claude(
+        prompt, Path(args.repo), plugin_root,
+        allowed_tools=["Bash", "Read", "LSP", "Skill"],
+        disallowed_tools=None,
+        model=args.model,
+        max_turns=args.max_turns,
+    )
+    if result.error:
+        report("umbrella_fallback", "FAIL", result.error, result)
+        return False
+    print(f"  init model: {init_event_model(result) or args.model}")
+    skill_ok = bool(result.skill_uses())
+    lsp_ok = any(lsp_result_matches(result, tu, args) for tu in result.lsp_uses())
+    calls = ctags_plugin_calls(result)
+    ctags_ok = any(
+        umbrella_ctags_result_ok(result.result_for(tu["id"]), args) for tu in calls
+    )
+    for tu in result.tool_uses:
+        tool_result = result.result_for(tu["id"])
+        tool_input = json.dumps(result.tool_input(tu), ensure_ascii=False)
+        print(f"  {tu['name']} tool_use: {tool_input}")
+        print(f"  {tu['name']} tool_result (is_error={tool_result.is_error}):")
+        lines = tool_result.text.splitlines()[:3]
+        if lines:
+            for line in lines:
+                print(f"    {line}")
+        else:
+            print("    (empty)")
+    if skill_ok and (lsp_ok or ctags_ok):
+        report(
+            "umbrella_fallback", "PASS",
+            "Skill code-search invoked; successful LSP or ctags-def result names the symbol",
+        )
+        return True
+    reasons = []
+    if not skill_ok:
+        reasons.append("Skill code-search not invoked")
+    if not lsp_ok and not ctags_ok:
+        reasons.append("no successful LSP result naming the symbol and no successful ctags-def result naming the symbol and file")
+    report(
+        "umbrella_fallback", "FAIL",
+        f"{'; '.join(reasons)}; tools: {summarize_tools(result)}",
+        result,
+    )
+    return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -465,7 +546,10 @@ def main() -> int:
         "--file", default=None,
         help="repo-relative file containing --symbol (enables LSP checks)",
     )
-    parser.add_argument("--model", default=None, help="model passed to claude --model")
+    parser.add_argument(
+        "--model", default=DEFAULT_MODEL,
+        help=f"model passed to claude --model (default {DEFAULT_MODEL})",
+    )
     parser.add_argument("--max-turns", type=int, default=8, help="claude --max-turns (default 8)")
     parser.add_argument(
         "--require-lsp", action="store_true",
@@ -495,6 +579,7 @@ def main() -> int:
             return 2
 
     plugin_root = Path(__file__).resolve().parents[1]
+    print(f"model: {args.model}")
 
     outcomes: list[bool | None] = []
     outcomes.append(check_ctags_routing(args, plugin_root))
@@ -503,7 +588,19 @@ def main() -> int:
     if args.file:
         lsp_raw_ok, lsp_available = check_lsp_raw(args, plugin_root)
         outcomes.append(lsp_raw_ok)
-        if lsp_available:
+        ignored = subprocess.run(
+            ["git", "-C", str(repo), "check-ignore", "-q", args.file],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        ).returncode == 0
+        if ignored:
+            print(
+                f"umbrella check: {args.file} is ignored by session root {repo} "
+                "(git check-ignore returned 0); using check_umbrella_fallback instead of check_lsp_routing"
+            )
+            outcomes.append(check_umbrella_fallback(args, plugin_root))
+        elif lsp_available:
             outcomes.append(check_lsp_routing(args, plugin_root))
         else:
             report("lsp_routing", "SKIP", "LSP tool not available")
