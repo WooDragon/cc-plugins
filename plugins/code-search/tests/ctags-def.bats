@@ -198,6 +198,27 @@ EOF
   [ "$output" = "src/i.go:8 member Bar" ]
 }
 
+@test "Given an extensionless non-executable shebang bash script in a git repo, ctags-def finds its function" {
+  require_universal_ctags
+  mkdir -p "$REPO/ops/bin"
+  printf '#!/usr/bin/env bash\ncheck_port() {\n  :\n}\n' > "$REPO/ops/bin/healthcheck"
+  chmod 644 "$REPO/ops/bin/healthcheck"
+  run "$HELPER_PATH" check_port "$REPO"
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
+  [ "$output" = "ops/bin/healthcheck:2 function check_port" ]
+}
+
+@test "Given an extensionless non-executable shebang bash script in a non-git directory, ctags-def finds its function" {
+  require_universal_ctags
+  local plain="$BATS_TEST_TMPDIR/plain-shebang"
+  mkdir -p "$plain/bin"
+  printf '#!/usr/bin/env bash\ncheck_port() {\n  :\n}\n' > "$plain/bin/healthcheck"
+  chmod 644 "$plain/bin/healthcheck"
+  run "$HELPER_PATH" check_port "$plain"
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
+  [ "$output" = "bin/healthcheck:2 function check_port" ]
+}
+
 @test "Given a symlink to a directory outside a non-git root, ctags-def ignores the target" {
   require_universal_ctags
   local plain="$BATS_TEST_TMPDIR/plain-link"

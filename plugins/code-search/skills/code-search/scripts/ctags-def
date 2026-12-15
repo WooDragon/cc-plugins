@@ -52,6 +52,7 @@ format_matches() {
 
 set -o pipefail
 # Both modes pass --links=no: a symlink never indexes files outside the scan root.
+# Both modes pass --guess-language-eagerly: a file whose name maps to no parser and that lacks an executable bit is identified by content (e.g. its shebang).
 if root="$(git -C "$dir_abs" rev-parse --show-toplevel 2>/dev/null)"; then
   # Inside a git repository: scan git's file list (tracked + untracked, not ignored)
   # from the repository root. DIR only locates the repository; it does not narrow
@@ -60,7 +61,7 @@ if root="$(git -C "$dir_abs" rev-parse --show-toplevel 2>/dev/null)"; then
   matches="$(
     cd "$root" || exit 2
     git -c core.quotePath=false ls-files -co --exclude-standard 2>/dev/null |
-      ctags -L - -f - --sort=no --output-format=json --fields=+n --links=no \
+      ctags -L - -f - --sort=no --output-format=json --fields=+n --links=no --guess-language-eagerly \
         --languages=-Markdown,-HTML,-JSON,-AsciiDoc,-Make,-Yaml,-XML \
         --langmap=TypeScript:+.tsx 2>/dev/null |
       format_matches
@@ -70,7 +71,7 @@ else
   # Outside a git repository: fall back to recursive scan with the fixed exclude list.
   root="$dir_abs"
   matches="$(
-    (cd "$root" && ctags -R -f - --sort=no --output-format=json --fields=+n --links=no \
+    (cd "$root" && ctags -R -f - --sort=no --output-format=json --fields=+n --links=no --guess-language-eagerly \
       --languages=-Markdown,-HTML,-JSON,-AsciiDoc,-Make,-Yaml,-XML \
       --langmap=TypeScript:+.tsx \
       --exclude=.git \
