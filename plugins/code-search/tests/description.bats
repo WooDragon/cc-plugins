@@ -114,7 +114,7 @@ PY
 
 # Execute only marked, single-line source examples, never shell text.
 source_example_scenario() {
-  python3 - "$SKILL_PATH" "$BATS_TEST_TMPDIR" "$1" <<'PY'
+  python3 - "$SKILL_PATH" "$BATS_TEST_TMPDIR" <<'PY'
 import json
 from pathlib import Path
 import shlex
@@ -124,26 +124,13 @@ import sys
 source = Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
 root = Path(sys.argv[2])
 fixture = root / "Component.tsx"
-tags = root / "navigation.tags"
 fixture.write_text('''export function SearchPanel() {
   return <Panel active={true} />;
 }
 // <Panel active={true} />
 const text = "<Panel active={true} />";
 ''', encoding="utf-8")
-source_dir = root / "source"
-if sys.argv[3] == "directory":
-    nested = source_dir / "nested"
-    nested.mkdir(parents=True)
-    fixture.rename(nested / fixture.name)
-    fixture = nested / fixture.name
-    for excluded in ("node_modules", "dist", "target", "vendor", ".git"):
-        decoy = source_dir / excluded
-        decoy.mkdir()
-        (decoy / "Decoy.tsx").write_text("export function SearchPanel() {}\n")
-    (source_dir / "linked").symlink_to(root, target_is_directory=True)
-replacements = {"<file.tsx>": str(fixture), "<source-dir>": str(source_dir),
-                "<tags>": str(tags), "<symbol>": "SearchPanel"}
+replacements = {"<file.tsx>": str(fixture)}
 
 def example(marker):
     anchor = "# example: " + marker
@@ -164,53 +151,22 @@ def assert_jsx_match(output):
     assert match["range"]["start"]["line"] == 1, match
     assert match["text"] == "<Panel active={true} />", match
 
-if sys.argv[3] == "tsx":
-    command = example("tsx-node")
-    assert command[:2] == ["ast-grep", "run"], command
-    command += ["--json=compact"]
-    assert_jsx_match(execute(command, 0))
-    language = command.index("--lang") + 1
-    assert command[language] == "tsx", command
-    mutated = command.copy()
-    mutated[language] = "typescript"
-    result = subprocess.run(mutated, cwd=root, text=True, capture_output=True)
-    assert result.returncode in (0, 1), (mutated, result.stderr)
-    try:
-        assert_jsx_match(result.stdout)
-    except (AssertionError, json.JSONDecodeError):
-        print("source TSX matches only the real node; tsx→typescript mutation rejected")
-    else:
-        raise AssertionError("known wrong TypeScript parser escaped the JSX oracle")
+command = example("tsx-node")
+assert command[:2] == ["ast-grep", "run"], command
+command += ["--json=compact"]
+assert_jsx_match(execute(command, 0))
+language = command.index("--lang") + 1
+assert command[language] == "tsx", command
+mutated = command.copy()
+mutated[language] = "typescript"
+result = subprocess.run(mutated, cwd=root, text=True, capture_output=True)
+assert result.returncode in (0, 1), (mutated, result.stderr)
+try:
+    assert_jsx_match(result.stdout)
+except (AssertionError, json.JSONDecodeError):
+    print("source TSX matches only the real node; tsx→typescript mutation rejected")
 else:
-    build = example("tags-build-directory" if sys.argv[3] == "directory" else "tags-build")
-    query = example("tags-query")
-    assert build[0] == "ctags" and query[0] == "readtags", (build, query)
-    assert build[build.index("-f") + 1] == query[query.index("-t") + 1] == str(tags)
-
-    def assert_definition(output):
-        entries = [line.split("\t") for line in output.splitlines()]
-        assert len(entries) == 1, f"expected one real definition, got: {output!r}"
-        name, path, address, *fields = entries[0]
-        assert name == "SearchPanel" and Path(path) == fixture, entries
-        assert address.startswith("/^export function SearchPanel()"), address
-        assert "kind:f" in fields or "f" in fields, fields
-
-    execute(build, 0)
-    for _ in range(2):
-        assert_definition(execute(query, 0))
-    if sys.argv[3] == "directory":
-        mutated = [arg for arg in build if arg != "-R"]
-        execute(mutated, 0)
-        output = execute(query, 0)
-        try:
-            assert_definition(output)
-        except AssertionError:
-            assert output == "", output
-            print("directory source finds only the real definition; no-R exit-0 empty-index mutation rejected")
-        else:
-            raise AssertionError("nonrecursive empty index escaped the definition oracle")
-    else:
-        print("source ctags/readtags examples navigate the real TSX definition twice")
+    raise AssertionError("known wrong TypeScript parser escaped the JSX oracle")
 PY
 }
 
@@ -234,7 +190,7 @@ PY
 @test "description maps definition, AST, and caller/text intents to their tools" {
   local description
   description="$(metadata '.description')"
-  assert_contains_all "$description" "调用链" "影响面" "LSP/SCIP"
+  assert_contains_all "$description" "调用链" "影响面" "定位实现" "LSP/SCIP"
   run search_mapping_contract "$description"
   if [ "$status" -ne 0 ]; then
     printf '%s\n' "$output" >&2
@@ -257,16 +213,23 @@ PY
   [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
 }
 
-@test "Given an unknown file and exact symbol, narrow candidates before ctags definition lookup" {
+@test "Given an unknown file and exact symbol, scripts/ctags-def looks up the definition" {
   run python3 - "$SKILL_PATH" <<'PY'
 from pathlib import Path
 import sys
 text = Path(sys.argv[1]).read_text()
 rows = [line for line in text.splitlines() if line.startswith("|")]
-assert any("文件未知" in row and "符号名确定" in row and "ctags" in row
-           and "模块/路径" in row and "文本" in row and "候选" in row
-           and "readtags" in row for row in rows), "missing unknown-file definition route"
+assert any("文件未知" in row and "符号名确定" in row and "scripts/ctags-def" in row
+           for row in rows), "missing unknown-file definition route"
+assert any("定义消歧" in row and "scripts/ctags-def" in row for row in rows)
+assert any("反复跨文件导航" in row and "scripts/ctags-def" in row for row in rows)
+assert any("LSP" in row and "Go/TS/TSX" in row and "ctags-def" in row for row in rows), "missing LSP-first route"
 assert "未知文件" in text.split("---", 2)[1], "missing description entry"
+assert "scripts/ctags-def" in text
+assert "tags-build" not in text and "readtags" not in text
+assert "先缩范围再建索引" not in text
+assert "grep -n" in text
+assert ".claude" in text and ".agents" in text
 PY
   [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
 }
@@ -286,34 +249,15 @@ PY
 
 @test "Given real JSX and lookalike text, the source TSX command matches only the node" {
   command -v ast-grep >/dev/null || skip "ast-grep missing; required acceptance incomplete"
-  run source_example_scenario tsx
+  run source_example_scenario
   [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
   [[ "$output" == *"tsx→typescript mutation rejected"* ]]
 }
 
-@test "Given repeated TSX navigation, source ctags/readtags commands share temporary tags" {
-  command -v ctags >/dev/null || skip "ctags missing; required acceptance incomplete"
-  command -v readtags >/dev/null || skip "readtags missing; required acceptance incomplete"
-  run ctags --version
-  [[ "$output" == *"Universal Ctags"* ]] || skip "Universal Ctags missing; required acceptance incomplete"
-  run source_example_scenario tags
-  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
-}
-
-@test "Given a source directory, recursive source indexing excludes decoys and rejects empty indexes" {
-  command -v ctags >/dev/null || skip "ctags missing; required acceptance incomplete"
-  command -v readtags >/dev/null || skip "readtags missing; required acceptance incomplete"
-  run ctags --version
-  [[ "$output" == *"Universal Ctags"* ]] || skip "Universal Ctags missing; required acceptance incomplete"
-  run source_example_scenario directory
-  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
-  [[ "$output" == *"no-R exit-0 empty-index mutation rejected"* ]]
-}
-
 @test "Given packaged guidance, versions and short-path descriptions stay synchronized" {
   local marketplace="$BATS_TEST_DIRNAME/../../../.claude-plugin/marketplace.json"
-  [ "$(jq -r '.version' "$PLUGIN_PATH")" = "1.1.2" ]
-  [ "$(jq -r '.plugins[] | select(.name == "code-search") | .version' "$marketplace")" = "1.1.2" ]
+  [ "$(jq -r '.version' "$PLUGIN_PATH")" = "1.2.0" ]
+  [ "$(jq -r '.plugins[] | select(.name == "code-search") | .version' "$marketplace")" = "1.2.0" ]
   [ "$(jq -r '.description' "$PLUGIN_PATH")" = "$(jq -r '.plugins[] | select(.name == "code-search") | .description' "$marketplace")" ]
   [[ "$(jq -r '.description' "$PLUGIN_PATH")" == *"ctags definition lookup"* ]]
   run python3 - "$BATS_TEST_DIRNAME/../README.md" "$BATS_TEST_DIRNAME/../../../CLAUDE.md" <<'PY'
@@ -323,13 +267,67 @@ readme = Path(sys.argv[1]).read_text()
 overview = Path(sys.argv[2]).read_text().split("### 代码搜索技能\n", 1)[1].split("\n### ", 1)[0]
 assert "never grep for definitions" not in readme
 assert "known file" in readme and "exact name" in readme
-assert any("file is unknown" in row and "module/path" in row and "text search" in row
-           and "ctags + readtags" in row for row in readme.splitlines())
+assert any("file is unknown" in row and "scripts/ctags-def" in row for row in readme.splitlines())
+assert "readtags" not in readme
 assert "tracked" in readme and "untracked" in readme
 assert "禁 grep 找定义" not in overview
 assert "已知文件" in overview and "grep" in overview
-assert any("文件未知" in row and "符号名确定" in row and "模块/路径" in row
-           and "文本" in row and "ctags + readtags" in row for row in overview.splitlines())
+assert any("文件未知" in row and "符号名确定" in row and "scripts/ctags-def" in row
+           for row in overview.splitlines())
+assert "readtags" not in overview
+assert "排除目录" in overview and ".claude" in overview and ".agents" in overview
+PY
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
+}
+
+@test "Given the bundled hint hook, README and code-search rows of CLAUDE.md do not claim no hooks" {
+  run python3 - "$BATS_TEST_DIRNAME/../README.md" "$BATS_TEST_DIRNAME/../../../CLAUDE.md" <<'PY'
+from pathlib import Path
+import sys
+
+readme = Path(sys.argv[1]).read_text(encoding="utf-8")
+ngdtsu = Path(sys.argv[2]).read_text(encoding="utf-8")
+forbidden = ("零 hook", "no hooks", "no hook")
+code_search_rows = [line for line in ngdtsu.splitlines() if "code-search" in line]
+assert "CODE_SEARCH_NUDGE" in readme, "README is missing the hook kill switch"
+assert "CODE_SEARCH_NUDGE" in ngdtsu, "CLAUDE.md is missing the hook kill switch"
+assert "UserPromptSubmit" in readme, "README is missing the prompt-time nudge hook"
+assert "UserPromptSubmit" in ngdtsu, "CLAUDE.md is missing the prompt-time nudge hook"
+assert code_search_rows, "CLAUDE.md has no code-search rows"
+checks = [("README.md", readme)] + [("CLAUDE.md", row) for row in code_search_rows]
+for name, text in checks:
+    for phrase in forbidden:
+        assert phrase not in text.lower(), f"{name} still claims no hook: {phrase}"
+PY
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
+}
+
+@test "Given LSP tools, skill routes definitions first to LSP and hooks declare the prompt nudge" {
+  run python3 - "$SKILL_PATH" "$BATS_TEST_DIRNAME/../hooks/hooks.json" <<'PY'
+from pathlib import Path
+import json
+import sys
+
+text = Path(sys.argv[1]).read_text(encoding="utf-8")
+rows = [line for line in text.splitlines() if line.startswith("|")]
+data_rows = [row for row in rows if "---" not in row and not row.startswith("| 意图")]
+assert data_rows, "missing decision table rows"
+assert "LSP" in data_rows[0] and "Go/TS/TSX" in data_rows[0] and "ctags-def" in data_rows[0], "LSP row is not first"
+assert "LSP 优先" in text and "workspaceSymbol" in text and "filePath" in text
+assert "server is starting" in text
+assert "Bash `rg`/`grep`" in text and "终端环境默认没有 Grep 工具" in text
+
+hooks = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+assert any(
+    "search-intent-nudge.sh" in hook.get("command", "")
+    for entry in hooks["hooks"]["UserPromptSubmit"]
+    for hook in entry["hooks"]
+), "missing UserPromptSubmit nudge hook"
+assert any(
+    entry.get("matcher") == "Bash" and "grep-head-nudge.sh" in hook.get("command", "")
+    for entry in hooks["hooks"]["PostToolUse"]
+    for hook in entry["hooks"]
+), "missing PostToolUse grep-head nudge hook"
 PY
   [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
 }

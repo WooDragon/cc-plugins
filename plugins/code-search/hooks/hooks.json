@@ -1,0 +1,28 @@
+{
+  "description": "Code-search advisory — two non-blocking hints: a UserPromptSubmit search-intent nudge and a PostToolUse grep-family head -N nudge",
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ${CLAUDE_PLUGIN_ROOT}/hooks/search-intent-nudge.sh",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ${CLAUDE_PLUGIN_ROOT}/hooks/grep-head-nudge.sh",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
