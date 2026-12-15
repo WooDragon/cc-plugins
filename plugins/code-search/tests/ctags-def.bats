@@ -40,6 +40,7 @@ setup() {
   run "$HELPER_PATH" NotDefinedAnywhere "$REPO"
   [ "$status" -eq 1 ]
   [[ "$output" == *"未命中"* ]]
+  [[ "$output" == *"仓库内扫描范围：git 文件列表（含嵌套独立仓库，各按其自身的忽略规则）"* ]]
   [[ "$output" == *".claude"* && "$output" == *".agents"* ]]
   [[ "$output" == *"grep -n"* ]]
 }
@@ -351,6 +352,7 @@ EOF
 
 @test "Given a nested repo with a broken .git file, ctags-def warns and returns parent results" {
   require_universal_ctags
+  # Git lists broken/src/a.go as a parent file unless broken/ is ignored as a candidate directory.
   printf 'broken/\n' >> "$REPO/.gitignore"
   mkdir -p "$REPO/broken/src"
   printf 'gitdir: %s\n' "$BATS_TEST_TMPDIR/nonexistent" > "$REPO/broken/.git"
@@ -390,4 +392,33 @@ EOF
   run "$HELPER_PATH" FindThing "$REPO"
   [ "$status" -ne 2 ]
   [ "$output" = "src/a.go:1 func FindThing" ]
+}
+
+@test "Given a nested repo with a corrupt index, ctags-def warns and returns parent results" {
+  require_universal_ctags
+  printf 'child/\n' >> "$REPO/.gitignore"
+  mkdir -p "$REPO/child/src"
+  printf 'export function zzCorruptIndex() {}\n' > "$REPO/child/src/a.ts"
+  git -C "$REPO/child" init -q
+  git -C "$REPO/child" add -A
+  git -C "$REPO/child" -c user.name=test -c user.email=test@example.com commit -qm init
+  printf 'garbage\n' > "$REPO/child/.git/index"
+  run --separate-stderr "$HELPER_PATH" FindThing "$REPO"
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
+  [ "$output" = "src/a.go:1 func FindThing" ]
+  [[ "$stderr" == *"跳过无法读取的嵌套仓库: child"* ]]
+}
+
+@test "Given a linked worktree inside a nested repo, ctags-def scans its files once" {
+  require_universal_ctags
+  printf 'child/\n' >> "$REPO/.gitignore"
+  mkdir -p "$REPO/child/src"
+  printf 'export function zzChildWt() {}\n' > "$REPO/child/src/wt.ts"
+  git -C "$REPO/child" init -q
+  git -C "$REPO/child" add -A
+  git -C "$REPO/child" -c user.name=test -c user.email=test@example.com commit -qm init
+  git -C "$REPO/child" worktree add -q "$REPO/child/wt" HEAD
+  run "$HELPER_PATH" zzChildWt "$REPO"
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
+  [ "$output" = "child/src/wt.ts:1 function zzChildWt" ] || { printf '%s\n' "$output" >&2; return 1; }
 }

@@ -53,7 +53,7 @@ format_matches() {
 # List git files of REPO prefixed by PREFIX, recursing into nested independent
 # repositories. core.quotePath=false keeps non-ASCII paths unquoted for ctags -L.
 list_repo_files() {
-  local repo="$1" prefix="$2" listing ignored entry
+  local repo="$1" prefix="$2" common="$3" listing ignored entry
   if ! listing="$(git -C "$repo" -c core.quotePath=false ls-files -co --exclude-standard 2>/dev/null)"; then
     return 1
   fi
@@ -73,20 +73,20 @@ list_repo_files() {
   while IFS= read -r entry; do
     [ -n "$entry" ] || continue
     case "$entry" in
-      */) visit_nested "$repo" "$prefix" "${entry%/}" ;;
+      */) visit_nested "$repo" "$prefix" "${entry%/}" "$common" ;;
     esac
   done <<< "$listing"
   while IFS= read -r entry; do
     [ -n "$entry" ] || continue
     case "$entry" in
-      */) visit_nested "$repo" "$prefix" "${entry%/}" ;;
+      */) visit_nested "$repo" "$prefix" "${entry%/}" "$common" ;;
     esac
   done <<< "$ignored"
   return 0
 }
 
 visit_nested() {
-  local prefix="$2" d="$3" full="$1/$3" nested_root nested_common
+  local prefix="$2" d="$3" common="$4" full="$1/$3" nested_root nested_common
   if [ -L "$full" ]; then
     return 0
   fi
@@ -101,10 +101,10 @@ visit_nested() {
     printf 'ctags-def: 跳过无法读取的嵌套仓库: %s%s\n' "$prefix" "$d" >&2
     return 0
   fi
-  if [ "$nested_common" = "$top_common" ]; then
+  if [ "$nested_common" = "$common" ]; then
     return 0
   fi
-  if ! list_repo_files "$full" "$prefix$d/"; then
+  if ! list_repo_files "$full" "$prefix$d/" "$nested_common"; then
     printf 'ctags-def: 跳过无法读取的嵌套仓库: %s%s\n' "$prefix" "$d" >&2
   fi
 }
@@ -119,7 +119,7 @@ if root="$(git -C "$dir_abs" rev-parse --show-toplevel 2>/dev/null)"; then
   top_common="$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"
   matches="$(
     cd "$root" || exit 2
-    list_repo_files "$root" "" |
+    list_repo_files "$root" "" "$top_common" |
       ctags -L - -f - --sort=no --output-format=json --fields=+n --links=no --guess-language-eagerly \
         --languages=-Markdown,-HTML,-JSON,-AsciiDoc,-Make,-Yaml,-XML \
         --langmap=TypeScript:+.tsx 2>/dev/null |

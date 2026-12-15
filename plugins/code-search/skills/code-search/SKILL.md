@@ -35,7 +35,7 @@ scripts/ctags-def '<symbol>' '<dir>'
 `<dir>` 可省略，默认当前目录。脚本要求带 **json** 输出特性的 **Universal Ctags** 与 **jq**（旧式 exuberant-ctags、未安装 ctags、缺少 json 特性或缺少 jq 时退出码 2）。每次调用现跑扫描（约 1–2 秒；标签经 JSON 输出由 jq 解析），不写 tags 或任何索引、缓存文件。
 
 - 输出每行 `相对仓库根的路径:行号 kind 名字`，按 tag 名精确匹配。仓库根由 `git -C <dir> rev-parse --show-toplevel` 确定；`<dir>` 只用于定位所属仓库——在 git 仓库内时从仓库根扫描整个仓库，不按 `<dir>` 收窄；不在 git 仓库内时以 `<dir>` 的绝对路径为根扫描。
-- 仓库内扫描范围：`git -C <root> ls-files -co --exclude-standard`（已跟踪与未被 `.gitignore` 忽略的未跟踪文件），由 git 忽略规则决定；不传额外排除表，被 git 忽略且不是仓库根的目录（如 `.venv/`）不会被搜到。被父仓库忽略或未跟踪的嵌套独立 git 仓库，按其自身的 git 文件列表纳入，路径带目录前缀；指向仓库外的符号链接与仓库根不是自身的目录不纳入。
+- 仓库内扫描范围：`git -C <root> ls-files -co --exclude-standard`（已跟踪与未被 `.gitignore` 忽略的未跟踪文件），由 git 忽略规则决定；不传额外排除表，被 git 忽略且不是仓库根的目录（如 `.venv/`）不会被搜到。被父仓库忽略或未跟踪的嵌套独立 git 仓库，按其自身的 git 文件列表纳入，路径带目录前缀；符号链接一律不纳入，仓库根不是自身的目录不纳入。
 - 非仓库目录回退：`ctags -R .` 加回退模式专用的固定排除表 `.git`、`.claude`、`.agents`、`node_modules`、`dist`、`build`、`vendor`、`target`、`coverage` 与 `*.min.js`；这些目录和文件里的同名符号不会被搜到，需要时可回退 `grep -n`。
 - 两种模式都关闭 Markdown、HTML、JSON、AsciiDoc、Make、Yaml、XML 解析。
 - 两种模式都传 `--links=no`：不跟随符号链接，链接指向的目录外文件不会被索引。
