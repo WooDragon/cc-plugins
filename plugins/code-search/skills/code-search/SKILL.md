@@ -10,7 +10,7 @@ description: |
 
 ## §1 决策表（意图 → 工具）
 
-**LSP 优先**：会话工具列表中存在 `LSP` 工具且目标语言为 Go/TS/TSX 时，找定义、查引用或调用点先用 LSP（`workspaceSymbol` 定位符号，或 `documentSymbol` 后 `goToDefinition` / `findReferences`）；不要先用 `scripts/ctags-def` 或 `rg`/`grep`。LSP 的 `filePath`、`line`、`character` 是必填项：`workspaceSymbol` 用 `query` 配仓库内任一存在的文件（line 1, character 1），`goToDefinition`/`findReferences` 用 `workspaceSymbol`/`documentSymbol` 给出的位置。TypeScript/TSX 服务器冷启动时 `workspaceSymbol` 首次请求可能返回 `No symbols found in workspace ... not finished indexing`：先对任一存在的 `.ts`/`.tsx` 文件（可直接用你想用的 filePath）执行一次 `documentSymbol` 预热（它也可能返回 `No symbols found in document`，属正常），再用同一参数重试 `workspaceSymbol`；不要因一次空结果放弃 LSP 改走 ctags-def/rg。LSP 返回 "server is starting" 时稍等后重试一次。仅当会话没有 LSP 工具、语言不支持或 LSP 不可用时，才用下表的 `scripts/ctags-def` 与 grep 兜底。
+**LSP 优先**：会话工具列表中存在 `LSP` 工具且目标语言为 Go/TS/TSX 时，找定义、查引用或调用点先用 LSP（`workspaceSymbol` 定位符号，或 `documentSymbol` 后 `goToDefinition` / `findReferences`）；不要先用 `scripts/ctags-def` 或 `rg`/`grep`。LSP 的 `filePath`、`line`、`character` 是必填项：`workspaceSymbol` 用 `query` 配仓库内任一存在的文件（line 1, character 1），`goToDefinition`/`findReferences` 用 `workspaceSymbol`/`documentSymbol` 给出的位置。TypeScript/TSX 用 `workspaceSymbol` 前先对任一存在的 `.ts`/`.tsx` 文件（可直接用你想用的 filePath）执行一次 `documentSymbol` 预热（它可能返回 `No symbols found in document` 或只列出该文件符号、不含目标，均属正常，不要据此停止）；随后用同一 filePath（line 1, character 1）调用 `workspaceSymbol` 查询目标符号（`query` 必填）；冷启动首次 `workspaceSymbol` 仍可能返回 `No symbols found in workspace ... not finished indexing`，此时重试一次；不要因一次空结果放弃 LSP 改走 ctags-def/rg。LSP 返回 "server is starting" 时稍等后重试一次。仅当会话没有 LSP 工具、语言不支持或 LSP 不可用时，才用下表的 `scripts/ctags-def` 与 grep 兜底。
 
 | 意图 | 工具 | 定位方式 |
 |------|------|----------|

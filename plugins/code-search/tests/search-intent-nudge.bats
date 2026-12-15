@@ -91,6 +91,10 @@ assert_silent() {
   assert_hit "帮我查一下 usePermission hook 的实现"
 }
 
+@test "positive: bare method-implementation request → nudge JSON" {
+  assert_hit "看一下这个方法的实现"
+}
+
 @test "positive: 1MB prompt with keyword at the front still nudges → nudge JSON" {
   local payload big_file="$BATS_TEST_TMPDIR/big-prompt.txt"
   # Keyword on line one, then ~1MB of multi-line text: grep -q exits early and the
@@ -215,6 +219,27 @@ assert_silent() {
 @test "negative: non-code search phrasing → silent" {
   local payload
   payload=$(make_payload "搜一下如何实现财务自由")
+  run --separate-stderr bash "$HOOK" <<< "$payload"
+  assert_silent
+}
+
+@test "negative: generic method-achievement phrasing (financial) → silent" {
+  local payload
+  payload=$(make_payload "有什么方法实现财务自由")
+  run --separate-stderr bash "$HOOK" <<< "$payload"
+  assert_silent
+}
+
+@test "negative: generic method-achievement phrasing (diet) → silent" {
+  local payload
+  payload=$(make_payload "通过什么方法实现减肥目标")
+  run --separate-stderr bash "$HOOK" <<< "$payload"
+  assert_silent
+}
+
+@test "negative: generic method-achievement phrasing (sleep) → silent" {
+  local payload
+  payload=$(make_payload "用什么方法实现睡眠改善")
   run --separate-stderr bash "$HOOK" <<< "$payload"
   assert_silent
 }
