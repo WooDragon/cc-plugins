@@ -41,6 +41,12 @@ Activation has two layers: the skill's `description` covers code-search and symb
 
 The plugin bundles one skill (`skills/code-search/SKILL.md`) covering the tool decision tree, intent-based strategy, combination techniques, context economy, and anti-patterns.
 
+## Environment Variables
+
+- `CODE_SEARCH_NUDGE=0` disables both non-blocking hints: the UserPromptSubmit search-intent nudge and the PostToolUse grep-head nudge.
+
+`scripts/ctags-def` requires Universal Ctags and `jq`; it exits 2 when either is missing. Both scan modes pass `--links=no`, so symbolic links are not followed and nothing outside the scan root is indexed through a link.
+
 ## Testing
 
 Run the bats suites:

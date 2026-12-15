@@ -178,3 +178,56 @@ EOF
   [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
   [ "$output" = "src/my file.go:1 func FindThing" ]
 }
+
+@test "Given a non-ASCII file name in a git repo, ctags-def still finds the symbol" {
+  require_universal_ctags
+  printf 'func UnicodeThing() {}\n' > "$REPO/src/中文.go"
+  run "$HELPER_PATH" UnicodeThing "$REPO"
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
+  [ "$output" = "src/中文.go:1 func UnicodeThing" ]
+}
+
+@test "Given a tab-indented Go interface method and struct field, ctags-def reports methodSpec and member" {
+  require_universal_ctags
+  printf 'package main\n\ntype I interface {\n\tFoo(x int) error\n}\n\ntype S struct {\n\tBar int\n}\n' > "$REPO/src/i.go"
+  run "$HELPER_PATH" Foo "$REPO"
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
+  [ "$output" = "src/i.go:4 methodSpec Foo" ]
+  run "$HELPER_PATH" Bar "$REPO"
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
+  [ "$output" = "src/i.go:8 member Bar" ]
+}
+
+@test "Given a symlink to a directory outside a non-git root, ctags-def ignores the target" {
+  require_universal_ctags
+  local plain="$BATS_TEST_TMPDIR/plain-link"
+  mkdir -p "$plain/src" "$BATS_TEST_TMPDIR/ext"
+  printf 'func FindThing() {}\n' > "$plain/src/a.go"
+  printf 'func FindThing() {}\n' > "$BATS_TEST_TMPDIR/ext/decoy.go"
+  ln -s "$BATS_TEST_TMPDIR/ext" "$plain/src/linked"
+  run "$HELPER_PATH" FindThing "$plain"
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
+  [ "$output" = "src/a.go:1 func FindThing" ]
+}
+
+@test "Given a symlink to a directory outside a git repo, ctags-def ignores the target in git mode" {
+  require_universal_ctags
+  mkdir -p "$BATS_TEST_TMPDIR/ext-git"
+  printf 'func FindThing() {}\n' > "$BATS_TEST_TMPDIR/ext-git/decoy.go"
+  ln -s "$BATS_TEST_TMPDIR/ext-git" "$REPO/src/linked"
+  run "$HELPER_PATH" FindThing "$REPO"
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
+  [ "$output" = "src/a.go:1 func FindThing" ]
+}
+
+@test "Given jq missing from PATH, ctags-def exits 2 and names jq" {
+  local fake="$BATS_TEST_TMPDIR/no-jq-bin"
+  mkdir -p "$fake"
+  printf '#!/bin/sh\necho "Universal Ctags fake"\n' > "$fake/ctags"
+  chmod +x "$fake/ctags"
+  ln -s "$(command -v head)" "$fake/head"
+  ln -s "$(command -v grep)" "$fake/grep"
+  run env PATH="$fake" "$BASH" "$HELPER_PATH" FindThing "$REPO"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"jq"* ]]
+}

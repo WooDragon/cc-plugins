@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Locate symbol definitions with Universal Ctags tag output.
+# Locate symbol definitions with Universal Ctags JSON tag output (parsed by jq).
 # Usage: ctags-def SYMBOL [DIR]
 set -u
 
@@ -30,30 +30,32 @@ if ! ctags --version 2>/dev/null | head -n 1 | grep -q '^Universal Ctags'; then
   exit 2
 fi
 
+if ! command -v jq >/dev/null 2>&1; then
+  printf 'ctags-def: 未找到 jq；需要 jq\n' >&2
+  exit 2
+fi
+
 dir_abs="$(cd "$dir" && pwd -P)" || exit 2
 
 # Keep only exact tag-name matches: path:line kind name
 format_matches() {
-  awk -F '\t' -v sym="$symbol" '
-    $1 == sym {
-      path = $2
-      sub(/^\.\//, "", path)
-      line = $5
-      sub(/^line:/, "", line)
-      printf "%s:%s %s %s\n", path, line, $4, $1
-    }
+  jq -r --arg sym "$symbol" '
+    select(._type == "tag" and .name == $sym)
+    | "\(.path | sub("^\\./"; "")):\(.line) \(.kind) \(.name)"
   '
 }
 
 set -o pipefail
+# Both modes pass --links=no: a symlink never indexes files outside the scan root.
 if root="$(git -C "$dir_abs" rev-parse --show-toplevel 2>/dev/null)"; then
   # Inside a git repository: scan git's file list (tracked + untracked, not ignored)
   # from the repository root. DIR only locates the repository; it does not narrow
   # the scan. No --exclude here: git ignore rules decide the scope.
+  # core.quotePath=false keeps non-ASCII paths unquoted for ctags -L.
   matches="$(
     cd "$root" || exit 2
-    git ls-files -co --exclude-standard 2>/dev/null |
-      ctags -L - -f - --sort=no --fields=+nK \
+    git -c core.quotePath=false ls-files -co --exclude-standard 2>/dev/null |
+      ctags -L - -f - --sort=no --output-format=json --fields=+n --links=no \
         --languages=-Markdown,-HTML,-JSON,-AsciiDoc,-Make,-Yaml,-XML \
         --langmap=TypeScript:+.tsx 2>/dev/null |
       format_matches
@@ -63,7 +65,7 @@ else
   # Outside a git repository: fall back to recursive scan with the fixed exclude list.
   root="$dir_abs"
   matches="$(
-    (cd "$root" && ctags -R -f - --sort=no --fields=+nK \
+    (cd "$root" && ctags -R -f - --sort=no --output-format=json --fields=+n --links=no \
       --languages=-Markdown,-HTML,-JSON,-AsciiDoc,-Make,-Yaml,-XML \
       --langmap=TypeScript:+.tsx \
       --exclude=.git \

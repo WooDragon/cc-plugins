@@ -71,6 +71,44 @@ assert_silent() {
   assert_hit "Where is GetChannel defined?"
 }
 
+@test "positive: who-calls phrasing with a symbol name → nudge JSON" {
+  assert_hit "谁调用了 GetChannel？"
+}
+
+@test "positive: where-used phrasing with a symbol name → nudge JSON" {
+  assert_hit "GetChannel 在哪里被用到？"
+}
+
+@test "positive: English who-calls prompt → nudge JSON" {
+  assert_hit "who calls GetChannel"
+}
+
+@test "positive: where-declared phrasing with a symbol name → nudge JSON" {
+  assert_hit "GetChannel 是在哪里声明的？"
+}
+
+@test "positive: implementation lookup for a hook → nudge JSON" {
+  assert_hit "帮我查一下 usePermission hook 的实现"
+}
+
+@test "positive: 1MB prompt with keyword at the front still nudges → nudge JSON" {
+  local payload big_file="$BATS_TEST_TMPDIR/big-prompt.txt"
+  # Keyword on line one, then ~1MB of multi-line text: grep -q exits early and the
+  # old printf-pipe form hits SIGPIPE. --arg would exceed ARG_MAX here, so use a file.
+  { printf '定义在哪\n'; head -c 1048576 /dev/zero | tr '\0' 'a' | fold -w 200; printf '\n'; } > "$big_file"
+  payload=$(jq -n --rawfile p "$big_file" '{hook_event_name:"UserPromptSubmit", prompt:$p}')
+  run --separate-stderr bash "$HOOK" <<< "$payload"
+  [ "$status" -eq 0 ] || { printf 'stderr: %s\n' "$stderr" >&2; return 1; }
+  [ -n "$output" ]
+  local ctx
+  ctx=$(echo "$output" | jq -r '.hookSpecificOutput.additionalContext')
+  [[ "$ctx" == *"code-search:code-search"* ]]
+}
+
+@test "positive: prompt with quotes, backslash and newline → valid nudge JSON" {
+  assert_hit $'定位 "GetChannel" 定义在哪个文件\\哪一行\n第二行'
+}
+
 # ============================================================
 # Negative: non-code and definition-of-concept prompts
 # ============================================================
@@ -96,6 +134,55 @@ assert_silent() {
   assert_silent
 }
 
+@test "negative: concept-definition search phrasing → silent" {
+  local payload
+  payload=$(make_payload "帮我找一下这个概念的定义")
+  run --separate-stderr bash "$HOOK" <<< "$payload"
+  assert_silent
+}
+
+@test "negative: English definition-of-done question → silent" {
+  local payload
+  payload=$(make_payload "What's the definition of done?")
+  run --separate-stderr bash "$HOOK" <<< "$payload"
+  assert_silent
+}
+
+@test "negative: English nearest-office question → silent" {
+  local payload
+  payload=$(make_payload "where is the nearest office")
+  run --separate-stderr bash "$HOOK" <<< "$payload"
+  assert_silent
+}
+
+@test "negative: paper citation lookup → silent" {
+  local payload
+  payload=$(make_payload "查一下这篇论文的引用")
+  run --separate-stderr bash "$HOOK" <<< "$payload"
+  assert_silent
+}
+
+@test "negative: poem line question → silent" {
+  local payload
+  payload=$(make_payload "这首诗哪一行最好")
+  run --separate-stderr bash "$HOOK" <<< "$payload"
+  assert_silent
+}
+
+@test "negative: code writing request without search intent → silent" {
+  local payload
+  payload=$(make_payload "帮我写段相关代码")
+  run --separate-stderr bash "$HOOK" <<< "$payload"
+  assert_silent
+}
+
+@test "negative: restaurant search → silent" {
+  local payload
+  payload=$(make_payload "找一下附近的餐厅")
+  run --separate-stderr bash "$HOOK" <<< "$payload"
+  assert_silent
+}
+
 # ============================================================
 # Kill switch & fail-open
 # ============================================================
@@ -116,6 +203,14 @@ assert_silent() {
   local payload
   payload=$(jq -n '{hook_event_name:"UserPromptSubmit", prompt:""}')
   run --separate-stderr bash "$HOOK" <<< "$payload"
+  assert_silent
+}
+
+@test "fail-open: jq missing from PATH → exit 0 and silent" {
+  local empty_dir="$BATS_TEST_TMPDIR/empty-bin" payload
+  mkdir -p "$empty_dir"
+  payload=$(make_payload "帮我定位这个 Go 仓库里 GetChannel 函数定义在哪个文件哪一行。")
+  run --separate-stderr env PATH="$empty_dir" "$BASH" "$HOOK" <<< "$payload"
   assert_silent
 }
 

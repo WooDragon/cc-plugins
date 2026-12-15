@@ -11,8 +11,9 @@ bats_require_minimum_version 1.5.0
 HOOK="$BATS_TEST_DIRNAME/../hooks/grep-head-nudge.sh"
 
 # make_payload <command> <stdout> [object|string] — construct a PostToolUse
-# Bash payload. tool_response is either {"stdout": <stdout>} or a bare string,
-# since the real host payload shape is not yet verified.
+# Bash payload. The real host tool_response is an object carrying stdout, stderr,
+# interrupted, isImage and noOutputExpected; the hook also accepts a bare string
+# and an object with only stdout, which the default shape below uses.
 make_payload() {
   local command="$1" stdout="$2" shape="${3:-object}"
   if [ "$shape" = "string" ]; then
@@ -66,6 +67,17 @@ assert_silent() {
   ctx=$(echo "$output" | jq -r '.hookSpecificOutput.additionalContext')
   [[ "$ctx" == *"匹配总数未知"* ]]
   [[ "$ctx" == *"head -2"* ]]
+}
+
+@test "positive: real host tool_response shape with extra fields → nudge JSON" {
+  local payload
+  payload=$(jq -n '{hook_event_name:"PostToolUse", tool_name:"Bash", tool_input:{command:"grep -rn foo . | head -3"}, tool_response:{stdout:"a\nb\nc\n", stderr:"", interrupted:false, isImage:false, noOutputExpected:false}}')
+  run --separate-stderr bash "$HOOK" <<< "$payload"
+  [ "$status" -eq 0 ]
+  [ -z "$stderr" ]
+  local ctx
+  ctx=$(echo "$output" | jq -r '.hookSpecificOutput.additionalContext')
+  [[ "$ctx" == *"恰为 3 行"* ]]
 }
 
 @test "positive: grep pattern containing ssh (sshd_config) is not excluded → nudge JSON" {
@@ -125,6 +137,14 @@ assert_silent() {
 
 @test "fail-open: malformed JSON on stdin → exit 0 and silent" {
   run --separate-stderr bash "$HOOK" <<< "not-json{{"
+  assert_silent
+}
+
+@test "fail-open: jq missing from PATH → exit 0 and silent" {
+  local empty_dir="$BATS_TEST_TMPDIR/empty-bin" payload
+  mkdir -p "$empty_dir"
+  payload=$(make_payload "grep -rn foo . | head -3" $'a\nb\nc\n')
+  run --separate-stderr env PATH="$empty_dir" "$BASH" "$HOOK" <<< "$payload"
   assert_silent
 }
 

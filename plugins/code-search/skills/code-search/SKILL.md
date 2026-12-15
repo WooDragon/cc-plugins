@@ -10,7 +10,7 @@ description: |
 
 ## §1 决策表（意图 → 工具）
 
-**LSP 优先**：会话工具列表中存在 `LSP` 工具且目标语言为 Go/TS/TSX 时，找定义、查引用或调用点先用 LSP（`workspaceSymbol` 定位符号，或 `documentSymbol` 后 `goToDefinition` / `findReferences`）；不要先用 `scripts/ctags-def` 或 `rg`/`grep`。LSP 的 `filePath`、`line`、`character` 是必填项：`workspaceSymbol` 用 `query` 配仓库内任一存在的文件（line 1, character 1），`goToDefinition`/`findReferences` 用 `workspaceSymbol`/`documentSymbol` 给出的位置。LSP 返回 "server is starting" 时稍等后重试一次。仅当会话没有 LSP 工具、语言不支持或 LSP 不可用时，才用下表的 `scripts/ctags-def` 与 grep 兜底。
+**LSP 优先**：会话工具列表中存在 `LSP` 工具且目标语言为 Go/TS/TSX 时，找定义、查引用或调用点先用 LSP（`workspaceSymbol` 定位符号，或 `documentSymbol` 后 `goToDefinition` / `findReferences`）；不要先用 `scripts/ctags-def` 或 `rg`/`grep`。LSP 的 `filePath`、`line`、`character` 是必填项：`workspaceSymbol` 用 `query` 配仓库内任一存在的文件（line 1, character 1），`goToDefinition`/`findReferences` 用 `workspaceSymbol`/`documentSymbol` 给出的位置。TypeScript/TSX 服务器刚启动时 `workspaceSymbol` 可能返回 `No symbols found in workspace ... not finished indexing`：先对相关 `.ts`/`.tsx` 文件执行一次 `documentSymbol`（或直接用 `documentSymbol` 得到行号），再重试 `workspaceSymbol`，不要因一次空结果放弃 LSP。LSP 返回 "server is starting" 时稍等后重试一次。仅当会话没有 LSP 工具、语言不支持或 LSP 不可用时，才用下表的 `scripts/ctags-def` 与 grep 兜底。
 
 | 意图 | 工具 | 定位方式 |
 |------|------|----------|
@@ -32,14 +32,15 @@ description: |
 scripts/ctags-def '<symbol>' '<dir>'
 ```
 
-`<dir>` 可省略，默认当前目录。脚本要求 **Universal Ctags**（旧式 exuberant-ctags 或未安装时退出码 2）。每次调用现跑扫描（约 1–2 秒，标签格式经管道解析），不写 tags 或任何索引、缓存文件。
+`<dir>` 可省略，默认当前目录。脚本要求 **Universal Ctags** 与 **jq**（旧式 exuberant-ctags、未安装 ctags 或缺少 jq 时退出码 2）。每次调用现跑扫描（约 1–2 秒；标签经 JSON 输出由 jq 解析），不写 tags 或任何索引、缓存文件。
 
 - 输出每行 `相对仓库根的路径:行号 kind 名字`，按 tag 名精确匹配。仓库根由 `git -C <dir> rev-parse --show-toplevel` 确定；`<dir>` 只用于定位所属仓库——在 git 仓库内时从仓库根扫描整个仓库，不按 `<dir>` 收窄；不在 git 仓库内时以 `<dir>` 的绝对路径为根扫描。
 - 仓库内扫描范围：`git -C <root> ls-files -co --exclude-standard`（已跟踪与未被 `.gitignore` 忽略的未跟踪文件），由 git 忽略规则决定；不传额外排除表，被 git 忽略的目录（如 `.venv/`）不会被搜到。
 - 非仓库目录回退：`ctags -R .` 加回退模式专用的固定排除表 `.git`、`.claude`、`.agents`、`node_modules`、`dist`、`build`、`vendor`、`target`、`coverage` 与 `*.min.js`；这些目录和文件里的同名符号不会被搜到，需要时可回退 `grep -n`。
 - 两种模式都关闭 Markdown、HTML、JSON、AsciiDoc、Make、Yaml、XML 解析。
+- 两种模式都传 `--links=no`：不跟随符号链接，链接指向的目录外文件不会被索引。
 - 仓库内按 git 文件列表扫描：tracked 与未跟踪的新源码都会命中（未跟踪文件须未被忽略），已跟踪生成物也可能出现。
-- 退出码：0 有命中；1 未命中（stderr 说明未命中并列出排除项，提示回退 `grep -n`）；2 用法、目录或 ctags 环境/执行错误（stderr 说明原因）。
+- 退出码：0 有命中；1 未命中（stderr 说明未命中并列出排除项，提示回退 `grep -n`）；2 用法、目录、ctags/jq 环境或执行错误（stderr 说明原因）。
 - ctags 结果只是定位线索，应以 Read 核对当前源码为准。未命中时回退 `grep -n`。
 - 同名符号结合路径、kind 与源码消歧；不同语言的 kind 含义可能不同。
 - `.tsx` 已并入 TypeScript 映射，无需手动配置 langmap。
@@ -88,4 +89,4 @@ Bash 输出超过内联上限（约 30,000 字符）时，完整输出会落盘�
 
 ## §7 安装
 
-本插件只提供方法，不分发二进制。macOS 可通过 `brew install universal-ctags ast-grep` 安装工具；Debian/Ubuntu 可通过 apt 安装 universal-ctags，ast-grep 可通过 `cargo install ast-grep` 或发行包安装。
+本插件只提供方法，不分发二进制。macOS 可通过 `brew install universal-ctags ast-grep jq` 安装工具；Debian/Ubuntu 可通过 apt 安装 universal-ctags jq，ast-grep 可通过 `cargo install ast-grep` 或发行包安装。

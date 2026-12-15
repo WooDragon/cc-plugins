@@ -26,11 +26,11 @@ _main() {
   [ -n "$prompt" ] || return
 
   local pattern
-  pattern='定义在哪|定义在哪个|在哪个文件.{0,12}定义|哪个文件.{0,12}定义|哪里定义|在哪.{0,12}定义|找.{0,8}定义|查找.{0,8}定义|定位.{0,8}定义|which file.{0,20}defin|where.{0,20}defined|definition of|find.{0,15}definition|调用点|调用方|调用链|callers?|call sites?|call chain|find references|references? of|usages? of|被.{0,12}调用|哪些地方.{0,12}调用|查.{0,4}引用|找.{0,4}引用|被.{0,12}引用|引用.{0,8}(在哪|位置|哪些|地方)|实现在哪|实现.{0,12}在哪|在哪.{0,12}实现|找.{0,8}实现|implementation of|find.{0,15}implementation|相关代码|代码.{0,12}在哪|代码.{0,12}位置|源码.{0,12}在哪|源代码.{0,12}在哪|在哪个文件|哪个文件里|哪一行|找一下.{0,20}(代码|函数|方法|组件|文件|符号)|搜一下.{0,20}(代码|函数|方法|组件|文件|符号)|查一下.{0,20}(代码|函数|方法|组件|文件|符号)|搜索.{0,12}(代码|函数|方法|组件|符号)|查找.{0,12}(代码|函数|方法|组件|符号)|定位.{0,12}(函数|方法|组件|符号|文件|代码)|符号名|符号.{0,6}(定义|在哪|位置)|ast-grep|find.{0,20}(code|symbol|function|method|component|file)|search.{0,20}(codebase|code|symbol|function|method)|locate.{0,15}(symbol|function|method|component|file)|where is'
+  pattern='定义在哪|定义在哪个|在哪个文件.{0,12}定义|哪个文件.{0,12}定义|哪里定义|在哪.{0,12}定义|在哪.{0,12}声明|(函数|方法|组件|类|结构体|接口|符号|变量|常量|类型|hook).{0,8}定义|(找|查|定位).{0,12}(函数|方法|组件|类|结构体|接口|符号).{0,8}定义|在哪个文件|哪个文件里|哪(一)?行.{0,12}(代码|函数|方法|组件|符号|定义|实现)|(代码|函数|方法|组件|符号|定义|实现).{0,12}哪(一)?行|找一下.{0,30}(代码|函数|方法|组件|文件|符号|实现)|搜一下.{0,30}(代码|函数|方法|组件|文件|符号|实现)|查一下.{0,30}(代码|函数|方法|组件|文件|符号|实现)|搜索.{0,12}(代码|函数|方法|组件|符号|实现)|查找.{0,12}(代码|函数|方法|组件|符号|实现)|定位.{0,12}(函数|方法|组件|符号|文件|代码|实现)|调用点|调用方|调用链|谁.{0,4}调用|被.{0,12}调用|哪些地方.{0,12}调用|被用到|(在哪|哪里).{0,8}(被)?(调用|用到|使用|引用|声明)|(查|找).{0,4}(代码|函数|方法|符号|组件).{0,4}引用|引用.{0,8}(在哪|位置|哪些|地方)|实现在哪|实现.{0,12}在哪|在哪.{0,12}实现|找.{0,8}实现|符号名|符号.{0,6}(定义|在哪|位置)|ast-grep|which file.{0,20}(defin|implement|declar)|where.{0,40}(defined|declared|implemented)|who calls?|find (references|usages|callers|definition|implementation)|callers? of|call sites?|call chain|references? to|usages? of|implementation of .{0,30}(function|method|class|symbol|component)|find.{0,20}(codebase|symbol|function|method|component)|search.{0,20}(codebase|code|symbol|function|method)|locate.{0,15}(symbol|function|method|component|file)'
 
-  printf '%s\n' "$prompt" | grep -Eiq -- "$pattern" || return
+  grep -Eiq -- "$pattern" <<< "$prompt" || return
 
-  msg='代码检索强制约定：在执行任何搜索（grep/rg/find/ctags/LSP/Read）之前，必须先调用 Skill code-search:code-search 并按其决策表选工具。会话有 LSP 工具且目标为 Go/TS/TSX 时，定义/引用/调用点优先 LSP；否则定义用 code-search 的 scripts/ctags-def <符号> <仓库> 兜底；文本搜索用 Bash rg/grep，先计数再分批。'
+  msg='代码检索强制约定：若本会话尚未加载 code-search skill，在执行任何搜索（grep/rg/find/ctags/LSP/Read）之前必须先调用 Skill code-search:code-search 并按其决策表选工具。会话有 LSP 工具且目标为 Go/TS/TSX 时，定义/引用/调用点优先 LSP；否则定义用 code-search 的 scripts/ctags-def <符号> <仓库> 兜底；文本搜索用 Bash rg/grep，先计数再分批。'
   msg_json=$(printf '%s' "$msg" | jq -Rs .) || return
   printf '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":%s}}' "$msg_json"
 }
