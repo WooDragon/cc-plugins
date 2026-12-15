@@ -20,7 +20,7 @@ claude plugin install code-search@cc-plugins
 | Find a definition once when the symbol name is known but the file is unknown | **scripts/ctags-def**: scans the git file list inside a repository (the working tree outside git) on each call (about 1–2 seconds) and matches the tag name exactly |
 | Disambiguate symbol definitions, kinds, or multiline declarations | **scripts/ctags-def**, then verify the source; output is `path:line kind name` |
 | Navigate repeatedly across files | **scripts/ctags-def**; no persistent index, tags file, or cache is written |
-| Existing LSP tools with Go/TS/TSX files: definitions, references, and call sites | **LSP** preferred first (`workspaceSymbol` / `documentSymbol` / `goToDefinition` / `findReferences`); fall back to **scripts/ctags-def** and grep when LSP is unavailable |
+| Existing LSP tools with Go/TS/TSX files: definitions, references, and call sites | **LSP** preferred first (`workspaceSymbol` / `documentSymbol` / `goToDefinition` / `findReferences`); when a semantic query stays empty after one retry, fall back to **scripts/ctags-def** (definitions) and `rg` rooted at the nested repository root (references and call sites), and fall back the same way when LSP is unavailable |
 | Find code matching an **AST structure shape** (imports, calls, JSX nodes, try/catch) | **ast-grep** (`ast-grep run -p`) |
 | Find **callers** / reference candidates / plain text | **grep**, then verify the source |
 | Resolve precise type-dependent relationships | **LSP/SCIP** (gopls, rust-analyzer, SCIP) |
@@ -55,10 +55,10 @@ Run the bats suites:
 bats plugins/code-search/tests/
 ```
 
-Pre-release headless e2e (loads this worktree's plugin via `--plugin-dir`, no cached-plugin change and no release):
+Pre-release headless e2e (loads this worktree's plugin via `--plugin-dir`, no cached-plugin change and no release; default model `claude-sonnet-5-5`, override with `--model`):
 
 ```bash
 python3 plugins/code-search/tests/headless_e2e.py --repo /path/to/repo --symbol GetChannel --file controller/channel.go
 ```
 
-It checks skill routing, `scripts/ctags-def` usage, the grep-head hint hook, and LSP checks when `--file` is given (`--require-lsp` turns a missing LSP tool into failure).
+It checks skill routing, `scripts/ctags-def` usage, the grep-head hint hook, and LSP checks when `--file` is given (`--require-lsp` turns a missing LSP tool into failure). When `--file` is ignored by the `--repo` git root (umbrella layout with a nested repository), the umbrella routing check replaces the LSP routing check and passes when the Skill is invoked and a successful `scripts/ctags-def` result names both the symbol and the `--file` path relative to `--repo`. LSP results are not used there, because the client drops results for paths ignored by the session root.

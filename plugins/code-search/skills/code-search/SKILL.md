@@ -10,7 +10,7 @@ description: |
 
 ## §1 决策表（意图 → 工具）
 
-**LSP 优先**：会话工具列表中存在 `LSP` 工具且目标语言为 Go/TS/TSX 时，找定义、查引用或调用点先用 LSP（`workspaceSymbol` 定位符号，或 `documentSymbol` 后 `goToDefinition` / `findReferences`）；不要先用 `scripts/ctags-def` 或 `rg`/`grep`。LSP 的 `filePath`、`line`、`character` 是必填项：`workspaceSymbol` 用 `query` 配仓库内任一存在的文件（line 1, character 1），`goToDefinition`/`findReferences` 用 `workspaceSymbol`/`documentSymbol` 给出的位置。TypeScript/TSX 用 `workspaceSymbol` 前先对任一存在的 `.ts`/`.tsx` 文件（可直接用你想用的 filePath）执行一次 `documentSymbol` 预热（它可能返回 `No symbols found in document` 或只列出该文件符号、不含目标，均属正常，不要据此停止）；随后用同一 filePath（line 1, character 1）调用 `workspaceSymbol` 查询目标符号（`query` 必填）；冷启动首次 `workspaceSymbol` 仍可能返回 `No symbols found in workspace ... not finished indexing`，此时重试一次；不要因一次空结果放弃 LSP 改走 ctags-def/rg。LSP 返回 "server is starting" 时稍等后重试一次。仅当会话没有 LSP 工具、语言不支持或 LSP 不可用时，才用下表的 `scripts/ctags-def` 与 grep 兜底。
+**LSP 优先**：会话工具列表中存在 `LSP` 工具且目标语言为 Go/TS/TSX 时，找定义、查引用或调用点先用 LSP（`workspaceSymbol` 定位符号，或 `documentSymbol` 后 `goToDefinition` / `findReferences`）；不要先用 `scripts/ctags-def` 或 `rg`/`grep`。LSP 的 `filePath`、`line`、`character` 是必填项：`workspaceSymbol` 用 `query` 配仓库内任一存在的文件（line 1, character 1），`goToDefinition`/`findReferences` 用 `workspaceSymbol`/`documentSymbol` 给出的位置。TypeScript/TSX 用 `workspaceSymbol` 前先对任一存在的 `.ts`/`.tsx` 文件（可直接用你想用的 filePath）执行一次 `documentSymbol` 预热（它可能返回 `No symbols found in document` 或只列出该文件符号、不含目标，均属正常，不要据此停止）；随后用同一 filePath（line 1, character 1）调用 `workspaceSymbol` 查询目标符号（`query` 必填）；冷启动首次 `workspaceSymbol` 仍可能返回 `No symbols found in workspace ... not finished indexing`，此时重试一次；不要因一次空结果放弃 LSP 改走 ctags-def/rg。LSP 语义查询（`workspaceSymbol`、`findReferences`、`goToDefinition`、`goToImplementation`）重试后仍为空，按 LSP 不可用处理（客户端会剔除被会话根 gitignore 的路径，空结果不证明符号不存在）。LSP 返回 "server is starting" 时稍等后重试一次。仅当会话没有 LSP 工具、语言不支持、LSP 不可用或 LSP 语义查询重试后仍为空时，才用下表的 `scripts/ctags-def` 与 grep 兜底：定义用 `scripts/ctags-def`，引用与调用点用以嵌套仓库根为路径的 `rg`（见 §4）。回退命中后可对命中文件执行 `documentSymbol` 核对位置（`documentSymbol` 不受该过滤），答复中说明结果来自 ctags/rg。
 
 | 意图 | 工具 | 定位方式 |
 |------|------|----------|
@@ -71,6 +71,13 @@ JSX 示例匹配真实节点，而非注释或字符串中的同形文本。其�
 命中规模未知时，先计数再决定展示方式：`rg -c <pattern>` 或 `grep -c` 给出每文件匹配行数，`rg -l <pattern> | wc -l` 给出文件数；会话有 Grep 工具时也可用 `output_mode: count`。总数超过一屏（约 50 行）时，按子目录或 `--glob` 分批查看，不一次拉取全部内容。限 `--glob` 前应先无过滤计数一次，避免漏掉非预期扩展名的文件（如 `.tsx` 与 `.ts`）。
 
 caller、引用、字符串、配置值与日志可按文本搜索。文本结果不能证明类型、多态或动态调用关系。
+
+**嵌套独立仓库（umbrella 根）**：目标文件被会话根 `.gitignore` 忽略、位于嵌套独立 git 仓库时，LSP 语义查询（`workspaceSymbol`/`findReferences`/`goToDefinition`/`goToImplementation`）重试后仍为空按 LSP 不可用处理（客户端会剔除被会话根 gitignore 的路径，空结果不证明不存在）。此时用以嵌套仓库根为路径参数的 `rg`：
+
+1. 命中文件取自 `scripts/ctags-def` 的输出（路径相对其所属仓库根，需拼上该根的绝对路径）；`git -C <命中文件所在目录> rev-parse --show-toplevel` 取嵌套仓库根；
+2. `rg -n -w '<符号>' '<嵌套仓库根>'`；命中规模未知时先用 `rg -c -w '<符号>' '<嵌套仓库根>'` 计数（沿用上文先计数规则）。
+
+不加 `--no-ignore`：嵌套仓库自身的 ignore 规则已挡住 `node_modules` 等，加了反而引入噪声；不需要 `-g` 排除项。以 umbrella 根作为路径时仍会跳过被该根 `.gitignore` 忽略的子目录（例如 `personal-infra/`），须指向嵌套仓库根。边界：只覆盖该一个嵌套仓库，跨仓库需对每个根各跑一次；文本命中不等于语义引用，答复中需说明。
 
 ## §5 结果边界与升级
 

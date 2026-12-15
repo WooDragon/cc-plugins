@@ -254,10 +254,25 @@ PY
   [[ "$output" == *"tsx→typescript mutation rejected"* ]]
 }
 
+@test "Given empty LSP semantic results, skill falls back to ctags-def and nested-repo-root rg" {
+  run python3 - "$SKILL_PATH" <<'PY'
+from pathlib import Path
+import sys
+
+text = Path(sys.argv[1]).read_text(encoding="utf-8")
+section1 = text.split("## §1", 1)[1].split("\n## §2", 1)[0]
+assert "重试后仍为空" in section1, "§1 missing retry-then-empty LSP fallback rule"
+section4 = text.split("## §4", 1)[1].split("\n## §5", 1)[0]
+assert "嵌套仓库根" in section4, "§4 missing nested repository root rg template"
+assert "不加 `--no-ignore`：嵌套仓库自身的 ignore 规则已挡住 `node_modules` 等，加了反而引入噪声；不需要 `-g` 排除项。" in section4, "§4 missing --no-ignore rationale sentence"
+PY
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
+}
+
 @test "Given packaged guidance, versions and short-path descriptions stay synchronized" {
   local marketplace="$BATS_TEST_DIRNAME/../../../.claude-plugin/marketplace.json"
-  [ "$(jq -r '.version' "$PLUGIN_PATH")" = "1.2.2" ]
-  [ "$(jq -r '.plugins[] | select(.name == "code-search") | .version' "$marketplace")" = "1.2.2" ]
+  [ "$(jq -r '.version' "$PLUGIN_PATH")" = "1.2.3" ]
+  [ "$(jq -r '.plugins[] | select(.name == "code-search") | .version' "$marketplace")" = "1.2.3" ]
   [ "$(jq -r '.description' "$PLUGIN_PATH")" = "$(jq -r '.plugins[] | select(.name == "code-search") | .description' "$marketplace")" ]
   [[ "$(jq -r '.description' "$PLUGIN_PATH")" == *"ctags definition lookup"* ]]
   run python3 - "$BATS_TEST_DIRNAME/../README.md" "$BATS_TEST_DIRNAME/../../../CLAUDE.md" <<'PY'

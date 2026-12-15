@@ -121,6 +121,39 @@ assert_silent() {
   assert_hit "帮我找一下函数 GetChannel 的定义"
 }
 
+@test "positive: empty LSP semantic result routes to ctags-def and nested-repo-root rg" {
+  local payload ctx
+  payload=$(make_payload "帮我定位这个 Go 仓库里 GetChannel 函数定义在哪个文件哪一行。")
+  run --separate-stderr bash "$HOOK" <<< "$payload"
+  [ "$status" -eq 0 ] || {
+    printf 'Expected exit 0, got %s\nstderr: %s\n' "$status" "$stderr" >&2
+    return 1
+  }
+  ctx=$(echo "$output" | jq -r '.hookSpecificOutput.additionalContext')
+  [[ "$ctx" == *"code-search:code-search"* ]]
+  [[ "$ctx" == *"LSP"* ]]
+  [[ "$ctx" == *"重试后仍为空"* ]] || {
+    printf 'missing 重试后仍为空 in injected context: %s\n' "$ctx" >&2
+    return 1
+  }
+  [[ "$ctx" == *"嵌套仓库根"* ]] || {
+    printf 'missing 嵌套仓库根 in injected context: %s\n' "$ctx" >&2
+    return 1
+  }
+  [[ "$ctx" != *"不要因一次空结果改用 rg"* ]] || {
+    printf 'stale phrase 不要因一次空结果改用 rg still present\n' >&2
+    return 1
+  }
+  [[ "$ctx" != *"未成功前不要用"* ]] || {
+    printf 'stale phrase 未成功前不要用 still present: %s\n' "$ctx" >&2
+    return 1
+  }
+  [[ "$ctx" == *"ctags-def"* ]] || {
+    printf 'missing ctags-def fallback in injected context: %s\n' "$ctx" >&2
+    return 1
+  }
+}
+
 # ============================================================
 # Negative: non-code and definition-of-concept prompts
 # ============================================================
