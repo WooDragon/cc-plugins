@@ -182,7 +182,7 @@ The existing auto-memory exclusions remain unchanged. Manually check Memory link
 `doc-maintenance` provides structured documentation workflows:
 
 - **Pre-flight**: layer validation, naming checks, duplicate detection
-- **Execute**: guided by operation-specific checklists (CREATE / MODIFY / RENAME / ARCHIVE / RESTRUCTURE / DEDUP)
+- **Execute**: guided by operation-specific checklists (CREATE / MODIFY / RENAME / ARCHIVE / RESTRUCTURE / DEDUP / SLIM)
 - **Post-flight**: index sync, broken link check, stale file cleanup
 
 The skill also enforces graduated CLAUDE.md governance — global `~/.claude/CLAUDE.md` requires all four generalization criteria to pass; project-level CLAUDE.md uses them as guidelines.
