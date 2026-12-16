@@ -433,12 +433,13 @@ PY
   fi
 }
 
-@test "skill contract: classify all six operations and check combinations separately" {
+@test "skill contract: classify all seven operations and check combinations separately" {
   assert_skill_contract '## 1. 操作类型判定' \
     '| **CREATE** | 新建文件' '| **MODIFY** | 编辑已有文件内容' \
     '| **RENAME** | 改变文件名或路径' '| **ARCHIVE** | 废弃或下线文件' \
     '| **RESTRUCTURE** | 目录调整、索引重建、批量整理' \
     '| **DEDUP** | 定期查重 / 去重审计' \
+    '| **SLIM** | 热路径瘦身' \
     '对每种类型分别走检查单'
 }
 
@@ -572,4 +573,20 @@ PY
     '排除 ops 配置 / 命令片段的固有复用' '所有反向引用已改指权威源' \
     '跨项目重复的扫描根已覆盖所有相关子仓库' \
     '把固有复用（占位符路径、无版本漂移的命令片段）误判为待治理重复'
+}
+
+@test "skill contract: SLIM classifies hot-path content keeps passive pointers and verifies net savings" {
+  assert_skill_contract '### 5.7 SLIM — 热路径瘦身' \
+    '每句标 H / C / D' '同一句既像 H 又像 D 时按 H 保留' \
+    '工作区干净（写前条件，不在写后复检）' '按其所在仓库分别执行' \
+    '**防偏离短理由归 H**' '**权威源唯一**' \
+    '历史时间线、观察数据与修订过程按 §2「时效隔离」归 Issue' \
+    '**指针刻意保持被动**' '不得改写成「前置阅读」' \
+    '**指针分节或分段放**' '到目标文件 grep 标题核验' \
+    '不校验节名、锚点或纯文本指针' '**迁移目标不热**' \
+    '**锚点不变**' '含全局 CLAUDE.md 与跨项目仓库' \
+    '**语义保真验收**' '字面 grep 为 0 不构成失败' \
+    '**净量报告**' '权威源增加的字节不计入' \
+    '**链接检查**' '它不校验纯文本指针与锚点' \
+    '把 SLIM 做成全仓自动扫描门禁' '不适合阻断式检查'
 }
