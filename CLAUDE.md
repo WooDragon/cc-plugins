@@ -114,7 +114,8 @@ plugins/
   github-collab/                 # GitHub 协作工作流插件（纯 skill，零 hook）
     .claude-plugin/plugin.json   # 插件元数据（纯 skill）
     skills/
-      github-collab/SKILL.md     # 管理者 / 协作者两条工作流 + PR 卡住速查表 + 分支保护配置附录
+      github-collab/SKILL.md     # 路由核心：角色边界 + 模块索引（按需加载 references/）
+      github-collab/references/  # maintainer-workflow / collaborator-workflow / friction-lookup / repo-setup / issue-governance
     README.md                    # 面向安装者说明
   deep-research/                 # 深度研究管线插件
     .claude-plugin/plugin.json   # 插件元数据（声明 skill + 4 个 native subagent）
