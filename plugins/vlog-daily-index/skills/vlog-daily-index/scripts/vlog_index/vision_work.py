@@ -172,6 +172,12 @@ def _group_package_errors(m, group, packages):
     return errors
 
 
+def unfinished_package_ids(ledger):
+    return {member['package_id'] for group in ledger['groups'].values()
+            if group['status'] != 'dispatch_failed' and not group['turn_finished']
+            for member in group['members']}
+
+
 def _reconcile(m, ledger, claims):
     packages = {p['id']: p for p in m['packages']}
     for group in ledger['groups'].values():
@@ -298,7 +304,7 @@ def run(args):
         m = read(state / 'manifest.json')
         _reconcile(m, ledger, claims)
         waiting = [p for p in m['packages'] if p['status'] == 'waiting_ai' and not p.get('shot_review')]
-        awaiting = [p['id'] for p in waiting if Path(p['result_path']).exists()]
+        awaiting = [p['id'] for p in waiting if p['id'] not in unfinished_package_ids(ledger) and Path(p['result_path']).exists()]
         result = {'target_presented_images': TARGET_IMAGES, 'groups_per_worker': GROUPS_PER_WORKER,
                   'unfinished_original_packages': sum(p['status'] != 'success' for p in m['packages'] if not p.get('shot_review')),
                   'host_available_workers': args.available_workers, 'reserved_for_sol': args.reserve_sol}

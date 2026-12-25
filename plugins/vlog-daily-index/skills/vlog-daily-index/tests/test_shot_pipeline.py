@@ -76,6 +76,16 @@ class ShotPipeline(unittest.TestCase):
    bad={'source':source,'host_capacity':{'evidence':'synthetic'}}
    self.assertEqual(work.next_action(out,bad,0)['next_action'],'recover_bind')
   self.assertEqual(work._ledger(out)['bundles'][b['bundle_id']]['status'],'reserved')
+ def test_running_result_is_not_accepted_until_native_final(self):
+  out=self.packets(1);b=work.next_action(out,caps(),2)
+  work.next_action(out,bundle_id=b['bundle_id'],native_agent_id='native-test');write_bundle(out,b)
+  self.assertEqual(work.next_action(out,caps(),2)['next_action'],'wait')
+  job=work._ledger(out)['jobs'][b['jobs'][0]];self.assertNotIn('accepted_path',job)
+  path=Path(work._ledger(out)['bundles'][b['bundle_id']]['results'][job['id']]);value=read(path);value['summary']='Updated synthetic summary';dump(path,value)
+  work.next_action(out,bundle_id=b['bundle_id'],outcome='complete',reason='Synthetic final')
+  self.assertEqual(work.next_action(out)['next_action'],'complete')
+  value['summary']='Changed after acceptance';dump(path,value)
+  self.assertEqual(work.next_action(out)['next_action'],'root_correction')
  def test_directories_slots_route_and_no_oversize_segment(self):
   out=self.packets(2,['one','two']);self.assertEqual(work.next_action(out,caps(),1)['next_action'],'wait_slots');b=work.next_action(out,caps(),2);self.assertEqual(len(b['jobs']),1)
   bad=caps();bad['models'][0]['reasoning_efforts']=['medium']
