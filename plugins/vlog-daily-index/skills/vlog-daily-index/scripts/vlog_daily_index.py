@@ -288,7 +288,11 @@ def packages(args,manifest=None):
 def import_results(args,manifest=None):
     m=manifest if manifest is not None else load(args); state=State(m['state_dir']); imported=[]; errors=[]
     try:
+        from vlog_index.vision_work import unfinished_package_ids
+        ledger_path=Path(m['state_dir'])/'vision-dispatch'/'groups.json'
+        unfinished=unfinished_package_ids(read(ledger_path)) if ledger_path.exists() else set()
         for p in m['packages']:
+            if p['id'] in unfinished: continue
             if getattr(args,'source_id',None) and p.get('source_id') not in args.source_id: continue
             if p['status']=='invalid' and not getattr(args,'refresh',False): continue
             if (p['status']=='success' and not getattr(args,'refresh',False)) or not Path(p['result_path']).exists(): continue

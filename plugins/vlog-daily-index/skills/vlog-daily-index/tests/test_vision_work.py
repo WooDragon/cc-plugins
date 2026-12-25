@@ -61,6 +61,18 @@ def finish(state, caps, action):
 
 
 class VisualWork(unittest.TestCase):
+    def test_running_draft_waits_for_native_final_before_import(self):
+        with tempfile.TemporaryDirectory() as td:
+            state,caps=setup(Path(td), [('s','a',0,2)])
+            action=next_work(state,caps); bind(state,action)
+            member=action['members'][0]; result(member,valid=False)
+            self.assertNotEqual(next_work(state,caps)['next_action'],'import_results')
+            self.assertEqual(invoke('import-results','--state',state)['imported'],[])
+            self.assertEqual(store.read(state/'manifest.json')['packages'][0]['status'],'waiting_ai')
+            result(member); report(state,action)
+            self.assertEqual(next_work(state,caps)['next_action'],'import_results')
+            self.assertEqual(invoke('import-results','--state',state)['imported'],[member['package_id']])
+
     def test_group_agent_route_and_followup_keep_declared_role_over_session_preference(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td); state,_=setup(root, [('s','a',i*20,11) for i in range(2)])
@@ -221,12 +233,12 @@ class VisualWork(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             state,caps=setup(Path(td), [('s','a',0,3)])
             action=next_work(state,caps); bind(state,action); result(action['members'][0],False)
+            report(state,action,'failed')
             imported=invoke('import-results','--state',state)
             self.assertIn('Every supplied image', imported['errors'][0]['error'])
             bad_path=Path(action['members'][0]['result_path']); before=bad_path.read_bytes()
             with self.assertRaises(ValueError): invoke('retry-visual','--state',state,'--package-id','p000','--reason','Correction evidence')
             self.assertEqual(before,bad_path.read_bytes())
-            report(state,action,'failed')
             retired=next_work(state,caps)
             next_work(state,None,'--retire-confirmed',retired['worker_id'],'--reason','Stopped')
             self.assertEqual(next_work(state,caps)['next_action'],'root_correction')
@@ -329,6 +341,8 @@ class VisualWork(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'Native visual turns'):
                 invoke('publish','--state',state)
             report(state,action)
+            self.assertEqual(next_work(state,caps)['next_action'],'import_results')
+            invoke('import-results','--state',state)
             retired=next_work(state,caps)
             self.assertEqual(retired['reason'],'visual_queue_drained')
             next_work(state,None,'--retire-confirmed',retired['worker_id'],'--reason','Native completion verified')
