@@ -325,7 +325,7 @@ def _next(root, m, ledger, claims, args):
             return {'next_action': 'wait', 'running_native_agent_ids': [w['native_agent_id'] for w in active],
                     'active_groups': [_task(ledger['groups'][w['group_id']], w) for w in active if w.get('group_id')],
                     'legacy_claims': legacy, 'reason': 'draining_owned_work',
-                    'note': 'For legacy claims, first confirm actual native completion and retain its evidence. After all grouped turns finish, release only confirmed-stopped legacy package IDs with existing results, then validate using import-results; use --refresh for changed previously imported results after confirming all owners in scope stopped. Unknown owners remain claimed.'}
+                    'note': 'For legacy claims, first confirm actual native completion and retain its evidence. After all grouped turns finish and all legacy native tasks are confirmed stopped, release only confirmed-stopped legacy package IDs with existing results, then validate using import-results; use --refresh for changed previously imported results after confirming all owners in scope stopped. Unknown owners remain claimed.'}
         invalid = [p['id'] for p in m['packages'] if p['status'] == 'invalid' and not p.get('shot_review')]
         if invalid: return {'next_action': 'root_correction', 'package_ids': invalid,
                             'note': 'Existing retry-visual / import-results --refresh rules apply; no automatic retry.'}
