@@ -288,11 +288,25 @@ def packages(args,manifest=None):
 def import_results(args,manifest=None):
     m=manifest if manifest is not None else load(args); state=State(m['state_dir']); imported=[]; errors=[]
     try:
-        from vlog_index.vision_work import unfinished_package_ids
-        ledger_path=Path(m['state_dir'])/'vision-dispatch'/'groups.json'
-        unfinished=unfinished_package_ids(read(ledger_path)) if ledger_path.exists() else set()
+        # Snapshot candidates first: a group cannot newly claim a result that
+        # already exists. Recover the journal under the same lock used to claim.
+        candidates={p['id'] for p in m['packages'] if Path(p['result_path']).exists()}
+        root=Path(m['state_dir'])/'vision-dispatch'
+        with RunLock(root):
+            vision_work.recover(root)
+            ledger_path=root/'groups.json'
+            ledger=read(ledger_path) if ledger_path.exists() else {'groups':{}}
+            unfinished=vision_work.unfinished_package_ids(ledger)
+            packages_by_id={p['id']:p for p in m['packages']}
+            guarded={member['package_id']:group for group in ledger['groups'].values()
+                     if group['status'] not in ('success','partial','dispatch_failed')
+                     for member in group['members']}
         for p in m['packages']:
+
+            if p['id'] not in candidates: continue
             if p['id'] in unfinished: continue
+            group=guarded.get(p['id'])
+            if group and vision_work._group_package_errors(m,group,packages_by_id): continue
             if getattr(args,'source_id',None) and p.get('source_id') not in args.source_id: continue
             if p['status']=='invalid' and not getattr(args,'refresh',False): continue
             if (p['status']=='success' and not getattr(args,'refresh',False)) or not Path(p['result_path']).exists(): continue

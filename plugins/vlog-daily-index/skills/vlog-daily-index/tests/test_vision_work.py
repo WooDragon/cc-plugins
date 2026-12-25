@@ -61,6 +61,41 @@ def finish(state, caps, action):
 
 
 class VisualWork(unittest.TestCase):
+    def test_import_freezes_existing_candidates_before_ledger_snapshot(self):
+        with tempfile.TemporaryDirectory() as td:
+            state,caps=setup(Path(td), [('s','a',0,2)])
+            action=next_work(state,caps); bind(state,action)
+            original=vision_work.recover
+            def write_during_snapshot(root):
+                result(action['members'][0])
+                return original(root)
+            with patch.object(vision_work,'recover',side_effect=write_during_snapshot):
+                self.assertEqual(invoke('import-results','--state',state)['imported'],[])
+            self.assertEqual(store.read(state/'manifest.json')['packages'][0]['status'],'waiting_ai')
+
+    def test_finished_group_with_changed_original_is_not_imported(self):
+        with tempfile.TemporaryDirectory() as td:
+            state,caps=setup(Path(td), [('s','a',0,2)])
+            action=next_work(state,caps); bind(state,action); result(action['members'][0]); report(state,action)
+            path=Path(action['members'][0]['package_path']); original=store.read(path)
+            changed=dict(original); changed['instructions']='changed'; store.dump(path,changed)
+            self.assertEqual(invoke('import-results','--state',state)['imported'],[])
+            self.assertEqual(store.read(state/'manifest.json')['packages'][0]['status'],'waiting_ai')
+            self.assertEqual(next_work(state,caps)['next_action'],'root_package_recovery')
+            store.dump(path,original)
+            self.assertEqual(invoke('import-results','--state',state)['imported'],[action['members'][0]['package_id']])
+
+    def test_import_recovers_transaction_before_checking_group(self):
+        with tempfile.TemporaryDirectory() as td:
+            state,caps=setup(Path(td), [('s','a',0,2)])
+            action=next_work(state,caps); bind(state,action); result(action['members'][0])
+            root=state/'vision-dispatch'
+            store.dump(root/'transaction.json',{'claims':store.read(root/'claims.json'),'ledger':store.read(root/'groups.json')})
+            (root/'groups.json').unlink()
+            self.assertEqual(invoke('import-results','--state',state)['imported'],[])
+            self.assertFalse((root/'transaction.json').exists())
+            self.assertEqual(store.read(state/'manifest.json')['packages'][0]['status'],'waiting_ai')
+
     def test_running_draft_waits_for_native_final_before_import(self):
         with tempfile.TemporaryDirectory() as td:
             state,caps=setup(Path(td), [('s','a',0,2)])
