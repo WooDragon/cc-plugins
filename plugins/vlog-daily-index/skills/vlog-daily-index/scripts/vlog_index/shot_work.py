@@ -218,10 +218,11 @@ def _next_action(output,capabilities=None,available=0,reserve=1,bundle_id=None,n
 def next_action(output,capabilities=None,available=0,reserve=1,bundle_id=None,native_agent_id=None,outcome=None,reason=None):
     root=local_root(output);root.mkdir(parents=True,exist_ok=True)
     with RunLock(root):
+        result=_next_action(output,capabilities,available,reserve,bundle_id,native_agent_id,outcome,reason)
         fresh=[]
         if bundle_id is None and isinstance(capabilities,dict):
-            # Persist optional notices before reserving a new bundle: failures
-            # cannot hide a successfully returned native spawn action.
+            # Optional diagnostics use the post-action state under this same lock.
+            # A diagnostic write failure cannot hide an already reserved action.
             try:
                 from .vision_work import capacity_advisories
                 data=_ledger(root);pending=[j for j in data['jobs'].values() if j['status'] in ('queued','running')]
@@ -234,7 +235,6 @@ def next_action(output,capabilities=None,available=0,reserve=1,bundle_id=None,na
                     if key not in seen:seen.append(key);fresh.append(message)
                 if fresh:_save(root,data)
             except (OSError,ValueError,TypeError,KeyError): fresh=[]
-        result=_next_action(output,capabilities,available,reserve,bundle_id,native_agent_id,outcome,reason)
         if fresh:result['advisories']=fresh
         return result
 

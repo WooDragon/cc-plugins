@@ -37,6 +37,17 @@ class ShotPipeline(unittest.TestCase):
    frames=fake_extract('',source,{'samples':[i/2 for i in range(images)],'index':n},self.root/f'frames{n}',None)
    p=analysis.make_packages(source,frames,[],self.root/f'packets{n}',size=images)[0];work.add_packet(out,source,read(p['path']),p)
   return out
+ def test_failed_route_does_not_consume_advisory(self):
+  out=self.packets(2);snapshot=caps();snapshot['host_capacity']={'evidence':'synthetic','effective_context_tokens':1000,'required_context_tokens':10000}
+  bad=copy.deepcopy(snapshot);bad['models'][0]['reasoning_efforts']=['medium']
+  with self.assertRaises(ValueError):work.next_action(out,bad,2)
+  self.assertTrue(work.next_action(out,snapshot,2).get('advisories'))
+ def test_completed_shots_do_not_report_capacity_demand(self):
+  out=self.packets(2);b=work.next_action(out,caps(),2)
+  work.next_action(out,bundle_id=b['bundle_id'],native_agent_id='native-test');write_bundle(out,b)
+  work.next_action(out,bundle_id=b['bundle_id'],outcome='complete',reason='Synthetic FINAL')
+  snapshot=caps();snapshot['host_capacity']={'evidence':'synthetic','effective_context_tokens':1000,'required_context_tokens':10000}
+  action=work.next_action(out,snapshot,2);self.assertEqual(action['next_action'],'complete');self.assertNotIn('advisories',action)
  def test_shot_spawn_uses_one_lock_even_with_advisory(self):
   out=self.packets(2);snapshot=caps();snapshot['host_capacity']={'evidence':'synthetic','hard_total_workers':1,'desired_total_workers':4}
   lock=work.RunLock
