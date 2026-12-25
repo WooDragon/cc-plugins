@@ -285,14 +285,19 @@ def packages(args,manifest=None):
     dump(Path(m['state_dir'])/'ready-packages.json',[p for p in m['packages'] if p['status']=='waiting_ai'])
     save(m); return created
 
-def import_results(args,manifest=None):
+def import_results(args,manifest=None,auto=False):
     m=manifest if manifest is not None else load(args); state=State(m['state_dir']); imported=[]; errors=[]
     try:
         # Snapshot candidates first: a group cannot newly claim a result that
         # already exists. Recover the journal under the same lock used to claim.
         candidates={p['id'] for p in m['packages'] if Path(p['result_path']).exists()}
         root=Path(m['state_dir'])/'vision-dispatch'
-        with RunLock(root):
+        try:
+            lock=RunLock(root); lock.__enter__()
+        except store.LockBusyError:
+            if auto: return {'imported':[], 'errors':[], 'deferred':'vision_dispatch_lock_busy'}
+            raise
+        try:
             vision_work.recover(root)
             ledger_path=root/'groups.json'
             ledger=read(ledger_path) if ledger_path.exists() else {'groups':{}}
@@ -301,10 +306,13 @@ def import_results(args,manifest=None):
             guarded={member['package_id']:group for group in ledger['groups'].values()
                      if group['status'] not in ('success','partial','dispatch_failed')
                      for member in group['members']}
+            claims=read(root/'claims.json') if (root/'claims.json').exists() else {}
+        finally:
+            lock.__exit__(None,None,None)
         for p in m['packages']:
 
             if p['id'] not in candidates: continue
-            if p['id'] in unfinished: continue
+            if p['id'] in unfinished or (auto and p['id'] in claims and not claims[p['id']].get('group_id')): continue
             group=guarded.get(p['id'])
             if group and vision_work._group_package_errors(m,group,packages_by_id): continue
             if getattr(args,'source_id',None) and p.get('source_id') not in args.source_id: continue
@@ -442,7 +450,7 @@ def _continue_day_parallel(args):
             while media_jobs or audio_jobs or any(c['waiting'] for c in contexts) or active:
                 if time.monotonic()-last_import>=2:
                     if any(p['status']=='waiting_ai' and Path(p['result_path']).exists() for p in m['packages']):
-                        import_results(SimpleNamespace(state=args.state,source_id=None,refresh=False),manifest=m)
+                        import_results(SimpleNamespace(state=args.state,source_id=None,refresh=False),manifest=m,auto=True)
                     last_import=time.monotonic()
                 previous_status=m['status']
                 if pause.exists(): stopped=True; m['status']='paused'
@@ -501,7 +509,7 @@ def _continue_day_parallel(args):
                 ctx['finished']=True
                 if not visual and not any(p.get('source_id')==ctx['source']['id'] for p in m['packages']):
                     packages(SimpleNamespace(state=args.state,source_id=[ctx['source']['id']],gps=args.gps,garmin_companion=getattr(args,'garmin_companion',None)),manifest=m)
-        import_results(SimpleNamespace(state=args.state,source_id=None,refresh=False),manifest=m)
+        import_results(SimpleNamespace(state=args.state,source_id=None,refresh=False),manifest=m,auto=True)
         m['queue_state'].update(media_pending=len(media_jobs),asr_local_pending=len(audio_jobs),waiting_audio_chunks=sum(len(c['waiting']) for c in contexts)); save(m)
         return {'status':m['status'],'queue_state':m['queue_state'],'coverage':report.coverage(m)}
     finally: state.close()
@@ -621,7 +629,7 @@ def _continue_day_serial(args):
                 if not existing:
                     created=packages(ns)
                     if created: print(json.dumps({'ready_packages':[p['id'] for p in created],'source':source['relative_path']},ensure_ascii=False),flush=True)
-                import_results(SimpleNamespace(state=m['state_dir'],source_id=None,refresh=False))
+                import_results(SimpleNamespace(state=m['state_dir'],source_id=None,refresh=False),auto=True)
                 m=load(args)
     finally: state.close()
     return {'status':m['status'],'coverage':report.coverage(m)}
@@ -718,7 +726,7 @@ def shot_work_action(args):
     if args.bundle_id:return result
     m=load(args)
     if shot_supplement.import_successes(m):
-        import_results(SimpleNamespace(state=args.state,source_id=None,refresh=False),m)
+        import_results(SimpleNamespace(state=args.state,source_id=None,refresh=False),m,auto=True)
     return result
 
 
@@ -731,7 +739,7 @@ def resolve_supplements(m):
 def daily_package(args):
     from types import SimpleNamespace
     from vlog_index.shot_supplement import daily_changes
-    import_results(SimpleNamespace(state=args.state,source_id=None,refresh=False))
+    import_results(SimpleNamespace(state=args.state,source_id=None,refresh=False),auto=True)
     m=load(args); resolve_supplements(m); cov=report.coverage(m)
     if m.get('config',{}).get('supplement_mode')=='shot_v1' and any(r.get('purpose')=='dynamic' and digest(r) not in m.get('supplemental_decisions',{}) for r in m.get('supplemental_pending',[])):
         raise ValueError('Dynamic candidates precede daily semantics: run accept-dynamic --reviewer ROOT --reason AUTHORIZED_POLICY, then supplement and shot-work')

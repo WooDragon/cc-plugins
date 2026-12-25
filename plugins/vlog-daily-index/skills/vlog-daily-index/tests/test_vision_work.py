@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from test_concurrency import fixture, invoke, native_capabilities, store
+from test_concurrency import fixture, invoke, native_capabilities, store, cli
 from vlog_index import vision_work
 from test_vision_route import claude_agent
 
@@ -61,6 +61,29 @@ def finish(state, caps, action):
 
 
 class VisualWork(unittest.TestCase):
+    def test_automatic_import_defers_when_dispatch_lock_busy(self):
+        from types import SimpleNamespace
+        from vlog_index.store import RunLock
+        with tempfile.TemporaryDirectory() as td:
+            state,caps=setup(Path(td), [('s','a',0,2)])
+            with RunLock(state/'vision-dispatch'):
+                response=cli.import_results(SimpleNamespace(state=state,source_id=None,refresh=False),auto=True)
+                self.assertEqual(response['deferred'],'vision_dispatch_lock_busy')
+                with self.assertRaises(store.LockBusyError):
+                    cli.import_results(SimpleNamespace(state=state,source_id=None,refresh=False))
+
+    def test_automatic_import_defers_legacy_claim_but_manual_import_is_preserved(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as td:
+            state,caps=setup(Path(td), [('s','a',0,2)])
+            m=store.read(state/'manifest.json'); member=m['packages'][0]
+            root=state/'vision-dispatch'; root.mkdir(exist_ok=True)
+            store.dump(root/'claims.json',{member['id']:{'worker':'legacy'}})
+            result({'package_id':member['id'],'package_path':member['path'],'result_path':member['result_path']})
+            args=SimpleNamespace(state=state,source_id=None,refresh=False)
+            self.assertEqual(cli.import_results(args,auto=True)['imported'],[])
+            self.assertEqual(cli.import_results(args)['imported'],[member['id']])
+
     def test_import_freezes_existing_candidates_before_ledger_snapshot(self):
         with tempfile.TemporaryDirectory() as td:
             state,caps=setup(Path(td), [('s','a',0,2)])
