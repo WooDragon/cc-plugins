@@ -37,6 +37,24 @@ class ShotPipeline(unittest.TestCase):
    frames=fake_extract('',source,{'samples':[i/2 for i in range(images)],'index':n},self.root/f'frames{n}',None)
    p=analysis.make_packages(source,frames,[],self.root/f'packets{n}',size=images)[0];work.add_packet(out,source,read(p['path']),p)
   return out
+ def test_drain_waits_for_receipt_and_does_not_claim_queued(self):
+  out=self.packets(3);b=work.next_action(out,caps(),2)
+  self.assertEqual(work.next_action(out,caps(),9,drain=True)['next_action'],'recover_bind')
+  work.next_action(out,bundle_id=b['bundle_id'],native_agent_id='native-a');write_bundle(out,b)
+  self.assertEqual(work.next_action(out,caps(),9,drain=True)['next_action'],'wait')
+  self.assertTrue(all(work._ledger(out)['jobs'][j]['status']=='running' for j in b['jobs']))
+  work.next_action(out,bundle_id=b['bundle_id'],outcome='complete',reason='Matching synthetic FINAL')
+  result=work.next_action(out,caps(),9,drain=True)
+  self.assertEqual((result['next_action'],result['queued_segments']),('drain_complete',1))
+  self.assertEqual(len(work._ledger(out)['bundles']),1)
+  self.assertEqual(work.next_action(out,caps(),2)['next_action'],'spawn')
+ def test_drain_reports_missing_completed_result_before_handoff(self):
+  out=self.packets(1);b=work.next_action(out,caps(),2)
+  work.next_action(out,bundle_id=b['bundle_id'],native_agent_id='native-a')
+  work.next_action(out,bundle_id=b['bundle_id'],outcome='complete',reason='Matching synthetic FINAL')
+  self.assertEqual(work.next_action(out,caps(),9,drain=True)['next_action'],'root_correction')
+  write_bundle(out,b)
+  self.assertEqual(work.next_action(out,caps(),9,drain=True)['next_action'],'drain_complete')
  def test_full_two_segment_budget_unknown_and_partial_completion_recovery(self):
   out=self.packets(2);b=work.next_action(out,caps(),2);self.assertEqual((b['next_action'],b['images'],len(b['jobs'])),('spawn',34,2))
   thin=read(b['task_path']);self.assertEqual(thin['instructions'],shot.INSTRUCTIONS+work.BUNDLE_INSTRUCTIONS);self.assertNotIn('result_schema',thin['members'][0]);self.assertNotIn('sha256',thin['members'][0]['frames'][0]);self.assertNotIn('preview',thin['members'][0]['frames'][0]);self.assertEqual(thin['members'][0]['requires_facts'],True);self.assertEqual(thin['members'][0]['program_pixel_cues']['columns'],['to_frame_1based','dB','R']);self.assertEqual(len(thin['members'][0]['program_pixel_cues']['adjacent_rows']),16)

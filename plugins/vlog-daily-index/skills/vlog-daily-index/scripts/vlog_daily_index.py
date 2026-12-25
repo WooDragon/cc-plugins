@@ -696,7 +696,7 @@ def shot_work_action(args):
     if getattr(args,'source_id',None):raise ValueError('shot-work owns complete frozen bundles; --source-id is not supported; filter at accept-dynamic or supplement instead')
     root=Path(args.state)/'shot-review'
     # Bind/completion facts do not depend on other package files or import success.
-    result=shot_work.next_action(root,read(args.native_capabilities) if args.native_capabilities else None,args.available_workers,args.reserve_sol,args.bundle_id,args.native_agent_id,args.outcome,args.reason)
+    result=shot_work.next_action(root,read(args.native_capabilities) if args.native_capabilities else None,args.available_workers,args.reserve_sol,args.bundle_id,args.native_agent_id,args.outcome,args.reason,getattr(args,'drain',False))
     if args.bundle_id:return result
     m=load(args)
     if shot_supplement.import_successes(m):
@@ -1098,7 +1098,7 @@ def main():
         if name=='render': p.add_argument('--daily',help='Semantic Agent merged daily JSON; citations are checked before rendering')
         if name=='accept-dynamic':p.add_argument('--reviewer',choices=('ROOT',),required=True);p.add_argument('--reason',required=True)
         if name=='shot-work':
-            p.add_argument('--native-capabilities');p.add_argument('--available-workers',type=int,default=0);p.add_argument('--reserve-sol',type=int,default=1);p.add_argument('--bundle-id');p.add_argument('--native-agent-id');p.add_argument('--outcome',choices=('complete','failed'));p.add_argument('--reason')
+            p.add_argument('--drain',action='store_true',help='Finish owned work without claiming queued segments');p.add_argument('--native-capabilities');p.add_argument('--available-workers',type=int,default=0);p.add_argument('--reserve-sol',type=int,default=1);p.add_argument('--bundle-id');p.add_argument('--native-agent-id');p.add_argument('--outcome',choices=('complete','failed'));p.add_argument('--reason')
         if name=='decide-supplement':
             p.add_argument('--request-id',required=True); p.add_argument('--decision',choices=('accept','reject'),required=True); p.add_argument('--reviewer',choices=('ROOT',),required=True); p.add_argument('--reason',required=True)
             p.add_argument('--restore-round-request',action='store_true',help='ROOT-confirmed recovery of an original canonical proposal omitted by an old round; never a new recursive request')
@@ -1129,6 +1129,7 @@ def main():
             p.add_argument('--available-workers',type=int,required=True); p.add_argument('--reserve-sol',type=int,default=1)
             if name=='vision-queue': p.add_argument('--claim-worker',action='append'); p.add_argument('--release',action='append')
             else:
+                p.add_argument('--drain',action='store_true',help='Finish owned work without claiming new groups')
                 p.add_argument('--group-id'); p.add_argument('--native-agent-id',help='Exact actual spawn receipt ID; logical worker aliases are not native IDs')
                 p.add_argument('--followup-confirmed',action='store_true',help='Exact current group was accepted by the native followup tool; requires --reason evidence')
                 p.add_argument('--outcome',choices=('complete','failed','context_warning'),help='Native turn has actually completed; failures/warnings stop reuse at this package boundary')

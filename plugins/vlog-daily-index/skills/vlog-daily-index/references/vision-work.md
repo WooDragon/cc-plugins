@@ -1,12 +1,12 @@
 # 原包工作组与原生worker
 
-默认用 `scripts/vlog_daily_index.py vision-work --state RUN_STATE --available-workers ACTUAL_FREE --reserve-sol 1 --native-capabilities CURRENT_SESSION_CAPABILITIES_JSON`。ROOT每轮重新读取真实native空闲名额；程序不调用模型、不自己spawn。模型例外与能力合同继续遵守[纯视觉路由](vision-routing.md)。
+默认用 `scripts/vlog_daily_index.py vision-work --state RUN_STATE --available-workers ACTUAL_FREE --reserve-sol 1 --native-capabilities CURRENT_SESSION_CAPABILITIES_JSON`。ROOT或明确授权且宿主支持的独立协调者每轮重新读取真实native空闲名额；程序不调用模型、不自己spawn。模型例外与能力合同继续遵守[纯视觉路由](vision-routing.md)。
 
 组调度保留run声明角色的优先级：Codex的Luna走model路由，Claude Code的声明agent走subagent_type路由、模型与档位仍由frontmatter承载；显式模型按原合同选择。续派前角色、agent/model路由、原生工具/参数或session变化均换新worker。两个宿主的工具能力须由各自真实会话提供，合成合同测试不代表Claude Code原生流水线已实测。
 
 每次只照 `next_action` 执行一步，再调用同一入口；无需心算组大小、选包或worker寿命：
 
-| next_action | ROOT的动作 |
+| next_action | 派发方的动作 |
 |---|---|
 | `spawn` | 用原样 `native_contract.native_spawn_parameters` 真正新建Agent，任务仅给 `task_path`；随即同入口加 `--group-id GROUP --native-agent-id ACTUAL_NATIVE_ID` 保存回执 |
 | `followup` | 向返回的实际 `native_agent_id` 原生续派 `task_path`；原生工具明确接受后，同入口加 `--group-id GROUP --followup-confirmed --reason NATIVE_ACCEPTANCE_EVIDENCE`，才进入running；不创建别名worker |
@@ -19,7 +19,7 @@
 | `root_correction` | 按具体错误使用已有 `retry-visual` 或 `import-results --refresh`；不自动无限重试 |
 | `visual_complete` | 视觉阶段完成，继续独立语义、专门地理与ROOT实质审查门槛 |
 
-bind/followup-confirmed/report/retire/failed回执操作先独立原子保存原生事实，只返回 `next`，不读取其他组原包或顺带派下一组；一个坏包不回滚健康worker的回执。新建/续派后保存 `group_id`；等待结果也可读 `vision-dispatch/groups.json` 取worker当前组。只有ROOT根据真实工具结果记录完成；模型自报与能力快照不是运行时模型证明。
+bind/followup-confirmed/report/retire/failed回执操作先独立原子保存原生事实，只返回 `next`，不读取其他组原包或顺带派下一组；一个坏包不回滚健康worker的回执。新建/续派后保存 `group_id`；等待结果也可读 `vision-dispatch/groups.json` 取worker当前组。只有实际派发方根据真实工具结果记录完成；模型自报与能力快照不是运行时模型证明。
 
 `followup`返回时持久化为pending_followup；发送前中断或已发送但ack丢失，下一次都返回完整recover_followup。若确已取得**本组**真实FINAL而接受回执丢失，可直接 `--group-id GROUP --outcome complete --reason MATCHING_GROUP_NATIVE_FINAL_EVIDENCE`；pending状态的这条路径必须有非空证据，不能沿用上一组completed。只有明确本组未启动或已停止的原生证据才记录本组 `failed --reason EVIDENCE` 并退休重排。旧版已running的在途组不猜测迁移，wait也返回完整active_groups供核对。接入 `vision-work` 后同run禁止 `vision-queue` 新claim，已有legacy claim可继续完成/安全释放，不双轨派新包。
 
@@ -34,3 +34,13 @@ worker一组在途；导入全部成功并收到真实turn完成回执后才能�
 `vision-dispatch/groups.json`记录组成员/状态、逻辑worker与实际native ID；`claims.json`保留逐原包唯一owner及旧claim兼容。两文件共用原有小锁，通过原子redo journal恢复，旧队列/纠正入口也先恢复journal；与媒体主RunLock互不争写manifest。未知native状态不按超时释放。结果文件已到但未导入只要求校验，媒体背压仍按真实未完原包与磁盘计算，不按组数缩水。
 
 只读离线规划可用 `tools/replay_vision_work.py --manifest LOCAL_MANIFEST [--manifest ...] --output ISOLATED_OUTPUT`；它只读原manifest/包JSON，在隔离目录输出明确标为metadata模拟的分组、覆盖对账和worker轮换统计，不读图片、不写观察、不调用Agent，不代表真实识图质量或配额收益。
+
+## 等待与协调者交接
+
+创建子Agent的父会话或协调者自身优先用宿主原生完成事件/唤醒等待，并在派发时声明长等待；不能仅要求子Agent等待而让父会话短轮询。支持无轮询时不要定时查询。必须设置超时时用30分钟兜底，受平台上限约束；收到通知立即处理并合并已到回执。超时只核实真实状态，不能推断结束、释放名额或重派。原生工具无事件能力时才按同一长间隔等待，不能忙轮询。
+
+有原生嵌套能力时，ROOT可派独立协调者桥接工作，保持ROOT及原角色/模型路由不变。可观测的当前已用上下文约80–100k、本协调者任内累计20个完成组或阶段结束时停止新领取；新协调者从零计数，不按全run历史完成数触发重复交接；不可观测的用量不猜。交接前 `vision-work --state RUN_STATE --available-workers ACTUAL_FREE --drain` 持续处理原有回执、恢复、等待和导入；该模式不会新建或续派工作组。`recover_followup` 是之前已保留的组，仍须核实原生状态；明确未发送才按原合同发送一次，未知不重发。`drain_complete` 仅表示本入口无未解决的所有权；已有legacy claim、媒体命令锁、其他入口及原生会话仍须分别核实安全边界。空闲原生worker需按真实完成/关闭证据退休；不得让新协调者意外续用旧上下文。媒体持锁时等安全边界，不能自行改状态。若无法确认在途或导入，暂停交接并保留恢复项。
+
+新协调者使用宿主支持的独立 `fork_turns=none`，最小交接只含run/state路径、当前阶段、必要未决项与证据引用；从原CLI和持久状态重新核实，历史摘要和计数不是运行事实。常规成功回执只回标识、状态和结果路径；完整结果留原文件，错误、恢复和能力提示不可省略。阶段业务裁决及发布门禁仍归ROOT。
+
+旧 `legacy_claims` 的排空：先由宿主确认对应原生任务确已结束并保留证据；全部group结束后，用原 `import-results` 校验已有结果，按原纠错规则处理错误。随后只对已确认停止的包执行 `vision-queue --state RUN_STATE --available-workers ACTUAL_FREE --release PACKAGE_ID`，再重新 `vision-work --drain`。旧release入口不接收证据参数，须由宿主保存证据；原生状态未知时保留claim。仍有未完成group时原导入门禁可能阻断，先排空group，不绕过门禁。

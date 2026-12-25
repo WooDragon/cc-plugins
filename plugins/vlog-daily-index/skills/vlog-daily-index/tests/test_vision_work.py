@@ -196,6 +196,14 @@ class VisualWork(unittest.TestCase):
             action=next_work(state,caps)
             self.assertEqual(action['next_action'],'wait')
             self.assertEqual(action['legacy_claims'],['p000'])
+            result({'package_path':str(Path(td)/'p000.package.json'),'result_path':str(Path(td)/'p000.result.json')})
+            drained=next_work(state,caps,'--drain')
+            self.assertEqual((drained['next_action'],drained['legacy_claims']),('wait',['p000']))
+            self.assertIn('confirm actual native completion',drained['note'])
+            self.assertFalse(invoke('import-results','--state',state)['errors'])
+            self.assertEqual(next_work(state,caps,'--drain')['next_action'],'wait')
+            invoke('vision-queue','--state',state,'--available-workers',8,'--release','p000')
+            self.assertEqual(next_work(state,caps,'--drain')['next_action'],'drain_complete')
 
     def test_legacy_queue_cannot_release_or_alias_group_worker(self):
         with tempfile.TemporaryDirectory() as td:
@@ -477,6 +485,34 @@ class VisualWork(unittest.TestCase):
                 daily=invoke('daily-package','--state',state)
                 self.assertEqual(daily['validated_packages'],1)
                 self.assertTrue(Path(daily['path']).exists())
+
+
+class DrainWork(unittest.TestCase):
+    def test_drain_recovers_and_waits_without_claiming_then_retires(self):
+        with tempfile.TemporaryDirectory() as td:
+            state,caps=setup(Path(td), [('s','a',i*20,11) for i in range(2)])
+            first=next_work(state,caps)
+            self.assertEqual(next_work(state,caps,'--drain')['next_action'],'recover_bind')
+            bind(state,first)
+            result(first['members'][0])
+            self.assertEqual(next_work(state,caps,'--drain')['next_action'],'wait')
+            report(state,first)
+            self.assertEqual(next_work(state,caps,'--drain')['next_action'],'import_results')
+            self.assertFalse(invoke('import-results','--state',state)['errors'])
+            retirement=next_work(state,caps,'--drain')
+            self.assertEqual(retirement['next_action'],'retire_worker')
+            next_work(state,None,'--retire-confirmed',retirement['worker_id'],'--reason','Synthetic native completion')
+            self.assertEqual(next_work(state,caps,'--drain')['next_action'],'drain_complete')
+            self.assertEqual(len(store.read(state/'vision-dispatch/groups.json')['groups']),1)
+            self.assertEqual(next_work(state,caps)['next_action'],'spawn')
+
+    def test_drain_pending_followup_must_recover(self):
+        with tempfile.TemporaryDirectory() as td:
+            state,caps=setup(Path(td), [('s','a',i*20,11) for i in range(2)])
+            first=next_work(state,caps);bind(state,first);finish(state,caps,first)
+            follow=next_work(state,caps)
+            self.assertEqual(follow['next_action'],'followup')
+            self.assertEqual(next_work(state,caps,'--drain')['next_action'],'recover_followup')
 
 
 if __name__=='__main__': unittest.main()

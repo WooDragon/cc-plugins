@@ -164,7 +164,7 @@ def _ingest(data):
                 if bundle.get('outcome')=='failed' and job.get('bundle_id')==bundle['id'] and job['status'] not in ('success','invalid'):job['status']='queued';job.pop('bundle_id',None)
     return errors
 
-def next_action(output,capabilities=None,available=0,reserve=1,bundle_id=None,native_agent_id=None,outcome=None,reason=None):
+def next_action(output,capabilities=None,available=0,reserve=1,bundle_id=None,native_agent_id=None,outcome=None,reason=None,drain=False):
     root=local_root(output);root.mkdir(parents=True,exist_ok=True)
     with RunLock(root):
         data=_ledger(root)
@@ -180,6 +180,12 @@ def next_action(output,capabilities=None,available=0,reserve=1,bundle_id=None,na
                 if b.get('outcome') not in (None,outcome):raise ValueError('Conflicting native completion receipt')
                 b.update(turn_finished=True,outcome=outcome,completion_evidence=reason)
             _save(root,data);return {'next_action':'next','receipt_saved':bundle_id}
+        # A drain waits for every owned turn before inspecting result drafts.
+        if drain:
+            active=[b for b in data['bundles'].values() if not b.get('turn_finished')]
+            for b in active:
+                if not b.get('native_agent_id'):return {'next_action':'recover_bind',**_action(b),'rule':'Recover actual spawn receipt; unknown dispatch must not be sent again'}
+            if active:return {'next_action':'wait','active_bundles':[_action(b) for b in active],'rule':'Only actual matching native FINAL closes a turn; no timeout requeue'}
         errors=_ingest(data);_save(root,data)
         active=[b for b in data['bundles'].values() if not b.get('turn_finished')]
         for b in active:
@@ -195,7 +201,7 @@ def next_action(output,capabilities=None,available=0,reserve=1,bundle_id=None,na
                 j['status']='invalid';j['validation_error']=str(error);errors.append({'job_id':j['id'],'task_path':j['task_path'],'error':str(error)})
         _save(root,data)
         queued.sort(key=lambda j:(j['directory'],j['source_id'],j['start'],j['id']))
-        if queued and max(0,available-reserve)>0:
+        if queued and not drain and max(0,available-reserve)>0:
             if not capabilities:return {'next_action':'blocked','reason':'Current native Luna max/image capability snapshot required'}
             contract=vision.shot_dispatch_contract(capabilities);selected=[];images=0;directory=queued[0]['directory'];common=read(queued[0]['task_path'])['input']
             for j in queued:
@@ -213,6 +219,7 @@ def next_action(output,capabilities=None,available=0,reserve=1,bundle_id=None,na
             _save(root,data);return {'next_action':'spawn',**_action(b),'recovery_required':errors}
         if errors:return {'next_action':'root_correction','errors':errors,'active_bundles':[_action(b) for b in active]}
         if active:return {'next_action':'wait','active_bundles':[_action(b) for b in active],'rule':'Only actual matching native FINAL closes a turn; no timeout requeue'}
+        if drain:return {'next_action':'drain_complete','queued_segments':len(queued)}
         if queued:return {'next_action':'wait_slots','queued_segments':len(queued)}
         return {'next_action':'complete','segments':len(data['jobs']),'cache_successes':sum(j['status']=='success' for j in data['jobs'].values())}
 
@@ -231,11 +238,11 @@ def main():
     q=sub.add_parser('validate');q.add_argument('--task',required=True);q.add_argument('--result')
     q=sub.add_parser('report');q.add_argument('--record',required=True);q.add_argument('--output',required=True)
     q=sub.add_parser('plan');q.add_argument('--candidates',required=True);q.add_argument('--select',type=int,action='append',required=True);q.add_argument('--start',type=float);q.add_argument('--end',type=float);q.add_argument('--output',required=True);q.add_argument('--ffmpeg',required=True)
-    q=sub.add_parser('next');q.add_argument('--output',required=True);q.add_argument('--native-capabilities');q.add_argument('--available-workers',type=int,default=0);q.add_argument('--reserve-sol',type=int,default=1);q.add_argument('--bundle-id');q.add_argument('--native-agent-id');q.add_argument('--outcome',choices=('complete','failed'));q.add_argument('--reason')
+    q=sub.add_parser('next');q.add_argument('--output',required=True);q.add_argument('--native-capabilities');q.add_argument('--available-workers',type=int,default=0);q.add_argument('--reserve-sol',type=int,default=1);q.add_argument('--bundle-id');q.add_argument('--native-agent-id');q.add_argument('--outcome',choices=('complete','failed'));q.add_argument('--reason');q.add_argument('--drain',action='store_true',help='Finish owned work without claiming queued segments')
     a=p.parse_args()
     if a.action=='prepare':v=shot.prepare(a.manifest,a.source_id,a.start,a.end,a.frames,a.output,a.ffmpeg,(a.effort,))
     elif a.action=='validate':v=shot.validate(a.task,a.result)
     elif a.action=='report':v=shot.report(a.record,a.output)
     elif a.action=='plan':v=plan_query(a.candidates,a.select,a.output,a.ffmpeg,a.start,a.end)
-    else:v=next_action(a.output,read(a.native_capabilities) if a.native_capabilities else None,a.available_workers,a.reserve_sol,a.bundle_id,a.native_agent_id,a.outcome,a.reason)
+    else:v=next_action(a.output,read(a.native_capabilities) if a.native_capabilities else None,a.available_workers,a.reserve_sol,a.bundle_id,a.native_agent_id,a.outcome,a.reason,a.drain)
     print(json.dumps(v,ensure_ascii=False,indent=2))
