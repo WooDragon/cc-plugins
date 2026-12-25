@@ -54,6 +54,12 @@ class ShotPipeline(unittest.TestCase):
   out=self.packets(4);snapshot=caps();snapshot['host_capacity']={'evidence':'Synthetic host report','effective_context_tokens':100000,'required_context_tokens':150000}
   first=work.next_action(out,snapshot,2);self.assertEqual(first['next_action'],'spawn');self.assertEqual(len(first['advisories']),1)
   self.assertNotIn('advisories',work.next_action(out,snapshot,2))
+ def test_optional_malformed_source_does_not_break_shot_wait(self):
+  out=self.packets(1);snapshot=caps();b=work.next_action(out,snapshot,2)
+  for source in (None,[], 'bad'):
+   bad={'source':source,'host_capacity':{'evidence':'synthetic'}}
+   self.assertEqual(work.next_action(out,bad,0)['next_action'],'recover_bind')
+  self.assertEqual(work._ledger(out)['bundles'][b['bundle_id']]['status'],'reserved')
  def test_directories_slots_route_and_no_oversize_segment(self):
   out=self.packets(2,['one','two']);self.assertEqual(work.next_action(out,caps(),1)['next_action'],'wait_slots');b=work.next_action(out,caps(),2);self.assertEqual(len(b['jobs']),1)
   bad=caps();bad['models'][0]['reasoning_efforts']=['medium']

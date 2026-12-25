@@ -227,7 +227,8 @@ def next_action(output,capabilities=None,available=0,reserve=1,bundle_id=None,na
         # Two segments can share a bundle: use a conservative worker demand.
         demand=[None]*((len(pending)+1)//2)
         seen=data.setdefault('capacity_advisories_seen',[]);fresh=[]
-        session=capabilities.get('source',{}).get('session_id')
+        source=capabilities.get('source')
+        session=source.get('session_id') if isinstance(source,dict) else None
         for kind,message in capacity_advisories(capabilities,pending,reserve,len(demand)):
             key=digest([session,kind,message])
             if key not in seen:seen.append(key);fresh.append(message)

@@ -210,13 +210,13 @@ def capacity_advisories(snapshot, waiting, reserve, worker_demand=None):
     """Only current-session host-reported facts; never infer capacity from free slots."""
     if not isinstance(snapshot,dict) or not waiting: return []
     source=snapshot.get('source',{}); facts=snapshot.get('host_capacity',{})
-    if source.get('kind')!='current_session_native_tool' or not source.get('session_id') or not isinstance(facts,dict) or not facts.get('evidence'): return []
+    if not isinstance(source,dict) or source.get('kind')!='current_session_native_tool' or not source.get('session_id') or not isinstance(facts,dict) or not facts.get('evidence'): return []
     warnings=[]
     effective=facts.get('effective_context_tokens'); needed=facts.get('required_context_tokens')
     if type(effective) is int and type(needed) is int and 0<effective<needed:
         warnings.append(('context',f'Effective context {effective} tokens is below the estimated need {needed}; work may require additional continuation. Use a larger supported window or continue with a compact handoff.'))
     total=facts.get('hard_total_workers'); target=facts.get('desired_total_workers')
-    if type(total) is int and type(target) is int and 0<total<target and total>reserve and (len(waiting) if worker_demand is None else worker_demand)>=target:
+    if type(total) is int and type(target) is int and 0<total<target and target>reserve and (len(waiting) if worker_demand is None else worker_demand)>=target-reserve:
         warnings.append(('concurrency',f'Host hard limit {total} workers is below desired {target}, including {reserve} reserved; pending work may take longer. Increase the supported host limit if available, or continue with the current limit.'))
     return warnings
 
@@ -311,12 +311,18 @@ def run(args):
                       'command': 'import-results', 'note': 'Use existing coordinator validator; wait if media holds the run lock.'}
         else:
             action = _next(root, m, ledger, claims, args)
-        snapshot=read(args.native_capabilities) if args.native_capabilities else None
+        # The route already captured its validated snapshot. For actions needing
+        # no route, optional diagnostics must not make a valid action fail.
+        snapshot=action.get('native_contract',{}).get('capability_snapshot')
+        if snapshot is None and args.native_capabilities:
+            try: snapshot=read(args.native_capabilities)
+            except (OSError,ValueError,UnicodeError): snapshot=None
         # Each group targets ten images and retains whole packages.
         demand=min(len(waiting),sum(len(p.get('core_frame_ids',[])) for p in waiting)//TARGET_IMAGES)
         notices=capacity_advisories(snapshot,waiting,args.reserve_sol,demand)
         seen=ledger.setdefault('capacity_advisories_seen',[])
-        session=snapshot.get('source',{}).get('session_id') if isinstance(snapshot,dict) else None
+        source=snapshot.get('source') if isinstance(snapshot,dict) else None
+        session=source.get('session_id') if isinstance(source,dict) else None
         fresh=[]
         for kind,message in notices:
             key=digest([session,kind,message])

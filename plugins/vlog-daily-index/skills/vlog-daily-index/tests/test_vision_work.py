@@ -61,6 +61,31 @@ def finish(state, caps, action):
 
 
 class VisualWork(unittest.TestCase):
+    def test_optional_capacity_file_cannot_break_import_or_wait(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td); state,caps=setup(root, [('s','a',0,11)])
+            action=next_work(state,caps); bind(state,action)
+            result(action['members'][0]); broken=root/'missing.json'
+            self.assertEqual(next_work(state,broken)['next_action'],'import_results')
+            broken.write_text('{bad')
+            self.assertEqual(next_work(state,broken)['next_action'],'import_results')
+            Path(action['members'][0]['result_path']).unlink()
+            self.assertEqual(next_work(state,broken)['next_action'],'wait')
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);state,_=setup(root,[('s','a',0,11)]);missing=root/'missing.json'
+            with self.assertRaises((OSError,ValueError)): next_work(state,missing)
+            self.assertFalse((state/'vision-dispatch/claims.json').exists())
+            manifest=store.read(state/'manifest.json'); manifest['packages'][0]['status']='success';store.dump(state/'manifest.json',manifest)
+            self.assertEqual(next_work(state,missing)['next_action'],'visual_complete')
+
+    def test_capacity_slot_units_and_malformed_source(self):
+        for source in (None, [], 'bad'):
+            self.assertEqual(vision_work.capacity_advisories({'source':source,'host_capacity':{'evidence':'synthetic'}},[1],1),[])
+        snapshot={'source':{'kind':'current_session_native_tool','session_id':'synthetic'},
+                  'host_capacity':{'evidence':'synthetic','hard_total_workers':1,'desired_total_workers':4}}
+        self.assertEqual(len(vision_work.capacity_advisories(snapshot,[1]*3,1,3)),1)
+        self.assertEqual(vision_work.capacity_advisories(snapshot,[1]*2,1,2),[])
+
     def test_capacity_advisories_use_evidence_and_deduplicate(self):
         with tempfile.TemporaryDirectory() as td:
             state,caps=setup(Path(td), [('s','a',i*20,11) for i in range(4)])
