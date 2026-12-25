@@ -37,6 +37,12 @@ class ShotPipeline(unittest.TestCase):
    frames=fake_extract('',source,{'samples':[i/2 for i in range(images)],'index':n},self.root/f'frames{n}',None)
    p=analysis.make_packages(source,frames,[],self.root/f'packets{n}',size=images)[0];work.add_packet(out,source,read(p['path']),p)
   return out
+ def test_shot_spawn_uses_one_lock_even_with_advisory(self):
+  out=self.packets(2);snapshot=caps();snapshot['host_capacity']={'evidence':'synthetic','hard_total_workers':1,'desired_total_workers':4}
+  lock=work.RunLock
+  with patch.object(work,'RunLock',wraps=lock) as acquired:
+   action=work.next_action(out,snapshot,2)
+  self.assertEqual(action['next_action'],'spawn');self.assertEqual(acquired.call_count,1)
  def test_full_two_segment_budget_unknown_and_partial_completion_recovery(self):
   out=self.packets(2);b=work.next_action(out,caps(),2);self.assertEqual((b['next_action'],b['images'],len(b['jobs'])),('spawn',34,2))
   thin=read(b['task_path']);self.assertEqual(thin['instructions'],shot.INSTRUCTIONS+work.BUNDLE_INSTRUCTIONS);self.assertNotIn('result_schema',thin['members'][0]);self.assertNotIn('sha256',thin['members'][0]['frames'][0]);self.assertNotIn('preview',thin['members'][0]['frames'][0]);self.assertEqual(thin['members'][0]['requires_facts'],True);self.assertEqual(thin['members'][0]['program_pixel_cues']['columns'],['to_frame_1based','dB','R']);self.assertEqual(len(thin['members'][0]['program_pixel_cues']['adjacent_rows']),16)

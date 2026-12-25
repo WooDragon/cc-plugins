@@ -61,6 +61,25 @@ def finish(state, caps, action):
 
 
 class VisualWork(unittest.TestCase):
+    def test_capacity_ignores_unverified_evidence_and_respects_configured_cap(self):
+        with tempfile.TemporaryDirectory() as td:
+            state,caps=setup(Path(td), [('s','a',i*20,11) for i in range(10)])
+            m=store.read(state/'manifest.json');m['config']['vision_concurrency']=6;store.dump(state/'manifest.json',m)
+            snapshot=store.read(caps)
+            for evidence in (' ',True,[],7):
+                snapshot['host_capacity']={'evidence':evidence,'hard_total_workers':2,'desired_total_workers':12}
+                store.dump(caps,snapshot);self.assertNotIn('advisories',next_work(state,caps,free=0))
+            snapshot['host_capacity']={'evidence':'verified','hard_total_workers':8,'desired_total_workers':12}
+            store.dump(caps,snapshot);self.assertNotIn('advisories',next_work(state,caps,free=0))
+
+    def test_capacity_ignores_results_awaiting_import(self):
+        with tempfile.TemporaryDirectory() as td:
+            state,caps=setup(Path(td), [('s','a',i*20,11) for i in range(4)])
+            m=store.read(state/'manifest.json')
+            for p in m['packages']: result({'package_path':p['path'],'result_path':p['result_path']})
+            snapshot=store.read(caps);snapshot['host_capacity']={'evidence':'verified','hard_total_workers':3,'desired_total_workers':8};store.dump(caps,snapshot)
+            action=next_work(state,caps);self.assertEqual(action['next_action'],'import_results');self.assertNotIn('advisories',action)
+
     def test_optional_capacity_file_cannot_break_import_or_wait(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td); state,caps=setup(root, [('s','a',0,11)])

@@ -166,74 +166,77 @@ def _ingest(data):
 
 def _next_action(output,capabilities=None,available=0,reserve=1,bundle_id=None,native_agent_id=None,outcome=None,reason=None):
     root=local_root(output);root.mkdir(parents=True,exist_ok=True)
-    with RunLock(root):
-        data=_ledger(root)
-        # Native facts commit independently, before any task/image/other-job inspection.
-        if bundle_id is not None:
-            b=data['bundles'][bundle_id]
-            if native_agent_id is not None:
-                if b.get('native_agent_id') not in (None,native_agent_id):raise ValueError('Cannot replace native owner')
-                if any(x['id']!=b['id'] and x.get('native_agent_id')==native_agent_id for x in data['bundles'].values()):raise ValueError('A new bundle needs a fresh native worker; do not alias/reuse beyond budget')
-                b.update(native_agent_id=native_agent_id,status='running')
-            if outcome is not None:
-                if not b.get('native_agent_id') or not reason or not reason.strip():raise ValueError('Completion requires exact bound native ID and actual turn evidence')
-                if b.get('outcome') not in (None,outcome):raise ValueError('Conflicting native completion receipt')
-                b.update(turn_finished=True,outcome=outcome,completion_evidence=reason)
-            _save(root,data);return {'next_action':'next','receipt_saved':bundle_id}
-        errors=_ingest(data);_save(root,data)
-        active=[b for b in data['bundles'].values() if not b.get('turn_finished')]
-        for b in active:
-            if not b.get('native_agent_id'):return {'next_action':'recover_bind',**_action(b),'errors':errors,'rule':'Recover actual spawn receipt; unknown dispatch must not be sent again'}
-        queued=[]
-        for j in data['jobs'].values():
-            if j.get('bundle_id') or j['status'] not in ('queued','invalid'):continue
-            try:
-                _check(j)
-                if j['images']!=len(read(j['task_path'])['input']['frames']) or not 2<=j['images']<=MAX_IMAGES:raise ValueError('Whole segment must contain 2..34 images and match its frozen image count')
-                j['status']='queued';j.pop('validation_error',None);queued.append(j)
-            except (ValueError,KeyError,TypeError,OSError) as error:
-                j['status']='invalid';j['validation_error']=str(error);errors.append({'job_id':j['id'],'task_path':j['task_path'],'error':str(error)})
-        _save(root,data)
-        queued.sort(key=lambda j:(j['directory'],j['source_id'],j['start'],j['id']))
-        if queued and max(0,available-reserve)>0:
-            if not capabilities:return {'next_action':'blocked','reason':'Current native Luna max/image capability snapshot required'}
-            contract=vision.shot_dispatch_contract(capabilities);selected=[];images=0;directory=queued[0]['directory'];common=read(queued[0]['task_path'])['input']
-            for j in queued:
-                if j['directory']!=directory:continue
-                if len(selected)>=MAX_SEGMENTS:break
-                task=read(j['task_path'])['input']
-                if images+j['images']>MAX_IMAGES or any(task[k]!=common[k] for k in ('instructions','result_schema')):continue
-                selected.append(j);images+=j['images']
-            if not selected:raise ValueError('A whole segment exceeds the conservative 34-image worker budget')
-            bid='bundle-'+uuid.uuid4().hex[:16];folder=root/'bundles'/bid;results={j['id']:str(folder/j['id']/'result.json') for j in selected}
-            b={'id':bid,'task_path':str(folder/'task.json'),'contract':contract,'jobs':[j['id'] for j in selected],'images':images,'results':results,'status':'reserved','turn_finished':False}
-            shot.write_new(folder/'task.json',_bundle_task(b,data));b['task_sha256']=file_hash(b['task_path'])
-            data['bundles'][bid]=b
-            for j in selected:j.update(bundle_id=bid,status='running')
-            _save(root,data);return {'next_action':'spawn',**_action(b),'recovery_required':errors}
-        if errors:return {'next_action':'root_correction','errors':errors,'active_bundles':[_action(b) for b in active]}
-        if active:return {'next_action':'wait','active_bundles':[_action(b) for b in active],'rule':'Only actual matching native FINAL closes a turn; no timeout requeue'}
-        if queued:return {'next_action':'wait_slots','queued_segments':len(queued)}
-        return {'next_action':'complete','segments':len(data['jobs']),'cache_successes':sum(j['status']=='success' for j in data['jobs'].values())}
+    data=_ledger(root)
+    # Native facts commit independently, before any task/image/other-job inspection.
+    if bundle_id is not None:
+        b=data['bundles'][bundle_id]
+        if native_agent_id is not None:
+            if b.get('native_agent_id') not in (None,native_agent_id):raise ValueError('Cannot replace native owner')
+            if any(x['id']!=b['id'] and x.get('native_agent_id')==native_agent_id for x in data['bundles'].values()):raise ValueError('A new bundle needs a fresh native worker; do not alias/reuse beyond budget')
+            b.update(native_agent_id=native_agent_id,status='running')
+        if outcome is not None:
+            if not b.get('native_agent_id') or not reason or not reason.strip():raise ValueError('Completion requires exact bound native ID and actual turn evidence')
+            if b.get('outcome') not in (None,outcome):raise ValueError('Conflicting native completion receipt')
+            b.update(turn_finished=True,outcome=outcome,completion_evidence=reason)
+        _save(root,data);return {'next_action':'next','receipt_saved':bundle_id}
+    errors=_ingest(data);_save(root,data)
+    active=[b for b in data['bundles'].values() if not b.get('turn_finished')]
+    for b in active:
+        if not b.get('native_agent_id'):return {'next_action':'recover_bind',**_action(b),'errors':errors,'rule':'Recover actual spawn receipt; unknown dispatch must not be sent again'}
+    queued=[]
+    for j in data['jobs'].values():
+        if j.get('bundle_id') or j['status'] not in ('queued','invalid'):continue
+        try:
+            _check(j)
+            if j['images']!=len(read(j['task_path'])['input']['frames']) or not 2<=j['images']<=MAX_IMAGES:raise ValueError('Whole segment must contain 2..34 images and match its frozen image count')
+            j['status']='queued';j.pop('validation_error',None);queued.append(j)
+        except (ValueError,KeyError,TypeError,OSError) as error:
+            j['status']='invalid';j['validation_error']=str(error);errors.append({'job_id':j['id'],'task_path':j['task_path'],'error':str(error)})
+    _save(root,data)
+    queued.sort(key=lambda j:(j['directory'],j['source_id'],j['start'],j['id']))
+    if queued and max(0,available-reserve)>0:
+        if not capabilities:return {'next_action':'blocked','reason':'Current native Luna max/image capability snapshot required'}
+        contract=vision.shot_dispatch_contract(capabilities);selected=[];images=0;directory=queued[0]['directory'];common=read(queued[0]['task_path'])['input']
+        for j in queued:
+            if j['directory']!=directory:continue
+            if len(selected)>=MAX_SEGMENTS:break
+            task=read(j['task_path'])['input']
+            if images+j['images']>MAX_IMAGES or any(task[k]!=common[k] for k in ('instructions','result_schema')):continue
+            selected.append(j);images+=j['images']
+        if not selected:raise ValueError('A whole segment exceeds the conservative 34-image worker budget')
+        bid='bundle-'+uuid.uuid4().hex[:16];folder=root/'bundles'/bid;results={j['id']:str(folder/j['id']/'result.json') for j in selected}
+        b={'id':bid,'task_path':str(folder/'task.json'),'contract':contract,'jobs':[j['id'] for j in selected],'images':images,'results':results,'status':'reserved','turn_finished':False}
+        shot.write_new(folder/'task.json',_bundle_task(b,data));b['task_sha256']=file_hash(b['task_path'])
+        data['bundles'][bid]=b
+        for j in selected:j.update(bundle_id=bid,status='running')
+        _save(root,data);return {'next_action':'spawn',**_action(b),'recovery_required':errors}
+    if errors:return {'next_action':'root_correction','errors':errors,'active_bundles':[_action(b) for b in active]}
+    if active:return {'next_action':'wait','active_bundles':[_action(b) for b in active],'rule':'Only actual matching native FINAL closes a turn; no timeout requeue'}
+    if queued:return {'next_action':'wait_slots','queued_segments':len(queued)}
+    return {'next_action':'complete','segments':len(data['jobs']),'cache_successes':sum(j['status']=='success' for j in data['jobs'].values())}
 
 def next_action(output,capabilities=None,available=0,reserve=1,bundle_id=None,native_agent_id=None,outcome=None,reason=None):
-    result=_next_action(output,capabilities,available,reserve,bundle_id,native_agent_id,outcome,reason)
-    if bundle_id is not None or not isinstance(capabilities,dict): return result
-    from .vision_work import capacity_advisories
-    root=local_root(output)
+    root=local_root(output);root.mkdir(parents=True,exist_ok=True)
     with RunLock(root):
-        data=_ledger(root)
-        pending=[j for j in data['jobs'].values() if j['status'] in ('queued','running')]
-        # Two segments can share a bundle: use a conservative worker demand.
-        demand=[None]*((len(pending)+1)//2)
-        seen=data.setdefault('capacity_advisories_seen',[]);fresh=[]
-        source=capabilities.get('source')
-        session=source.get('session_id') if isinstance(source,dict) else None
-        for kind,message in capacity_advisories(capabilities,pending,reserve,len(demand)):
-            key=digest([session,kind,message])
-            if key not in seen:seen.append(key);fresh.append(message)
-        if fresh:result['advisories']=fresh;_save(root,data)
-    return result
+        fresh=[]
+        if bundle_id is None and isinstance(capabilities,dict):
+            # Persist optional notices before reserving a new bundle: failures
+            # cannot hide a successfully returned native spawn action.
+            try:
+                from .vision_work import capacity_advisories
+                data=_ledger(root);pending=[j for j in data['jobs'].values() if j['status'] in ('queued','running')]
+                seen=data.setdefault('capacity_advisories_seen',[])
+                source=capabilities.get('source'); session=source.get('session_id') if isinstance(source,dict) else None
+                for kind,message in capacity_advisories(capabilities,pending,reserve,(len(pending)+1)//2):
+                    facts=capabilities['host_capacity']
+                    stable=(facts.get('effective_context_tokens'),facts.get('required_context_tokens')) if kind=='context' else (facts.get('hard_total_workers'),facts.get('desired_total_workers'),reserve)
+                    key=digest([session,kind,stable])
+                    if key not in seen:seen.append(key);fresh.append(message)
+                if fresh:_save(root,data)
+            except (OSError,ValueError,TypeError,KeyError): fresh=[]
+        result=_next_action(output,capabilities,available,reserve,bundle_id,native_agent_id,outcome,reason)
+        if fresh:result['advisories']=fresh
+        return result
 
 def require_finished(root):
     root=Path(root)

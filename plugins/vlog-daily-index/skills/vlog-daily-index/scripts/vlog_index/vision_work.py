@@ -210,7 +210,7 @@ def capacity_advisories(snapshot, waiting, reserve, worker_demand=None):
     """Only current-session host-reported facts; never infer capacity from free slots."""
     if not isinstance(snapshot,dict) or not waiting: return []
     source=snapshot.get('source',{}); facts=snapshot.get('host_capacity',{})
-    if not isinstance(source,dict) or source.get('kind')!='current_session_native_tool' or not source.get('session_id') or not isinstance(facts,dict) or not facts.get('evidence'): return []
+    if not isinstance(source,dict) or source.get('kind')!='current_session_native_tool' or not source.get('session_id') or not isinstance(facts,dict) or not isinstance(facts.get('evidence'),str) or not facts['evidence'].strip(): return []
     warnings=[]
     effective=facts.get('effective_context_tokens'); needed=facts.get('required_context_tokens')
     if type(effective) is int and type(needed) is int and 0<effective<needed:
@@ -321,14 +321,18 @@ def run(args):
             try: snapshot=read(args.native_capabilities)
             except (OSError,ValueError,UnicodeError): snapshot=None
         # Each group targets ten images and retains whole packages.
-        demand=min(len(waiting),sum(len(p.get('core_frame_ids',[])) for p in waiting)//TARGET_IMAGES)
-        notices=capacity_advisories(snapshot,waiting,args.reserve_sol,demand)
+        owned_running={member['package_id'] for group in ledger['groups'].values() if group['status']!='dispatch_failed' and not group['turn_finished'] for member in group['members']}
+        needs_work=[p for p in waiting if p['id'] not in awaiting or p['id'] in owned_running]
+        demand=min(6,m['config'].get('vision_concurrency',2),len(needs_work),sum(len(p.get('core_frame_ids',[])) for p in needs_work)//TARGET_IMAGES)
+        notices=capacity_advisories(snapshot,needs_work,args.reserve_sol,demand)
         seen=ledger.setdefault('capacity_advisories_seen',[])
         source=snapshot.get('source') if isinstance(snapshot,dict) else None
         session=source.get('session_id') if isinstance(source,dict) else None
         fresh=[]
         for kind,message in notices:
-            key=digest([session,kind,message])
+            facts=snapshot['host_capacity']
+            stable=(facts.get('effective_context_tokens'),facts.get('required_context_tokens')) if kind=='context' else (facts.get('hard_total_workers'),facts.get('desired_total_workers'),args.reserve_sol)
+            key=digest([session,kind,stable])
             if key not in seen: seen.append(key);fresh.append(message)
         if fresh: result['advisories']=fresh
         commit(root, claims, ledger)
