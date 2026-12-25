@@ -280,6 +280,23 @@ class Result(BaseModel):
     supplemental_requests:list[dict]=[]
     summary:str
 
+def initial_result_schema():
+    # Describe the initial package contract without narrowing the shared daily model.
+    schema=Result.model_json_schema()
+    schema['$defs']['Evidence']['properties']['precision']['enum'].remove('video_interval')
+    schema['properties']['supplemental_requests']['items']={
+        'type':'object',
+        'properties':{
+            'purpose':{'type':'string'}, 'source_id':{'type':'string'},
+            'start':{'type':'number'}, 'end':{'type':'number'},
+            'reason':{'type':'string'}, 'question':{'type':'string'},
+            'evidence_ids':{'type':'array','items':{'type':'string'}}},
+        'required':['source_id','start','end','reason'],
+        'allOf':[{'if':{'properties':{'purpose':{'const':'dynamic'}},'required':['purpose']},
+                  'then':{'required':['question','evidence_ids'],
+                          'properties':{'evidence_ids':{'minItems':2,'uniqueItems':True}}}}]}
+    return schema
+
 class DailyResult(BaseModel):
     model_config=ConfigDict(extra='forbid')
     summary:str
@@ -361,7 +378,7 @@ def make_packages(source,frames,transcripts,output_dir,gps=None,size=10,visual_m
         source_context['metadata']={k:v for k,v in source['metadata'].items() if k!='location_points'}
         frame_ids={f['id'] for f in context+core}
         locations=[p for p in (gps or []) if p.get('frame_id') in frame_ids]
-        payload={'schema_version':SCHEMA_VERSION,'prompt_version':PROMPT_VERSION,'instructions':VISION_INSTRUCTIONS,'source':source_context,'core_frame_ids':[f['id'] for f in core],'frames':context+core,'transcripts':tr,'gps':locations,'interval':{'start':begin,'end':end},'image_warning':'技术预览以各帧preview记录为准；缺少已验证变换时不推断画面质量。','result_schema':Result.model_json_schema()}
+        payload={'schema_version':SCHEMA_VERSION,'prompt_version':PROMPT_VERSION,'instructions':VISION_INSTRUCTIONS,'source':source_context,'core_frame_ids':[f['id'] for f in core],'frames':context+core,'transcripts':tr,'gps':locations,'interval':{'start':begin,'end':end},'image_warning':'技术预览以各帧preview记录为准；缺少已验证变换时不推断画面质量。','result_schema':initial_result_schema()}
         payload['dynamic_request_policy']='bounded_sampling_v1'
         if 'fps' in source:source_context['fps']=source['fps']
         if visual_mode:

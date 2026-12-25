@@ -17,7 +17,9 @@ def parse_events(events, protocol):
         raw.append({'event':event,'data':data})
         if data=='[DONE]' and protocol.get('done_sentinel'):
             finished=True; continue
-        obj=json.loads(data)
+        try: obj=json.loads(data)
+        except ValueError as e: raise UnknownServerState('Invalid stream record') from e
+        if not isinstance(obj,dict): raise UnknownServerState('Stream record must be an object')
         kind=obj.get(protocol.get('event_field','type')) or event
         if protocol.get('terminal_field'):
             terminal=obj.get(protocol['terminal_field'])==protocol.get('terminal_value',True)
@@ -76,8 +78,10 @@ class ASRClient:
                             events.append((event,data))
                             dump(raw_output,{'events':events,'content_type':content_type,'complete':False})
                 dump(raw_output,{'events':events,'content_type':content_type,'complete':False,'seconds':time.monotonic()-started})
-                if not stream:
-                    final=json.loads(events[0][1])
+                if not stream and content_type=='application/json':
+                    try: final=json.loads(events[0][1]) if len(events)==1 else None
+                    except (ValueError, IndexError) as e: raise UnknownServerState('Invalid JSON response') from e
+                    if not isinstance(final,dict): raise UnknownServerState('Expected one JSON object')
                     if not isinstance(final.get('text'),str): raise UnknownServerState('JSON response does not have a complete text field')
                     if len(events)!=1: raise UnknownServerState('Non-stream sample returned multiple records; inspect full saved response')
                     result={'text':final['text'],'raw_final':final,'events':events,'precision':'chunk','transport':'json','content_type':content_type}

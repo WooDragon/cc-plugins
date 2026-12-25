@@ -1,0 +1,58 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+from unittest.mock import patch
+
+from vlog_index import analysis, asr
+
+
+class ContractRegressions(unittest.TestCase):
+    def test_initial_schema_describes_dynamic_and_excludes_video(self):
+        schema = analysis.initial_result_schema()
+        self.assertNotIn('video_interval', schema['$defs']['Evidence']['properties']['precision']['enum'])
+        self.assertIn('video_interval', analysis.DailyResult.model_json_schema()['$defs']['Evidence']['properties']['precision']['enum'])
+        request = schema['properties']['supplemental_requests']['items']
+        self.assertTrue({'purpose', 'question', 'reason', 'evidence_ids'} <= set(request['properties']))
+        self.assertIn('question', request['allOf'][0]['then']['required'])
+
+    def test_http_response_content_type_and_terminal_gate(self):
+        cases = [
+            ('application/json', b'{"text":"complete"}', None, True),
+            ('application/x-ndjson', b'{"text":"partial"}\n', None, False),
+            ('application/x-ndjson', b'{"type":"final","text":"complete"}\n', {'final_event':'final'}, True),
+            ('application/x-ndjson', b'{"text":"partial"}\n{"text":"more"}\n', None, False),
+            ('application/x-ndjson', b'{bad\n', None, False),
+            ('application/json', b'{bad', None, False),
+            ('application/json', b'[]', None, False),
+        ]
+        for content_type, body, protocol, valid in cases:
+            with self.subTest(content_type=content_type, body=body), tempfile.TemporaryDirectory() as td:
+                root = Path(td); wav = root / 'test.wav'; wav.write_bytes(b'synthetic')
+                class Handler(BaseHTTPRequestHandler):
+                    def do_POST(self):
+                        self.rfile.read(int(self.headers['Content-Length']))
+                        self.send_response(200)
+                        self.send_header('Content-Type', content_type)
+                        self.send_header('Content-Length', str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    def log_message(self, *args): pass
+                server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+                thread = Thread(target=server.serve_forever, daemon=True); thread.start()
+                self.addCleanup(thread.join)
+                self.addCleanup(server.server_close)
+                self.addCleanup(server.shutdown)
+                with patch.object(asr, 'host_data_root', return_value=root):
+                    client = asr.ASRClient(f'http://127.0.0.1:{server.server_port}', protocol=protocol)
+                    if valid:
+                        result = client.transcribe(wav, root/'raw.json', stream=False)
+                        self.assertEqual(result['text'], 'complete')
+                        self.assertEqual(json.loads(client.gate.read_text())['status'], 'idle')
+                    else:
+                        with self.assertRaises(asr.UnknownServerState):
+                            client.transcribe(wav, root/'raw.json', stream=False)
+                        self.assertEqual(json.loads(client.gate.read_text())['status'], 'unknown')
+                        self.assertFalse(json.loads((root/'raw.json').read_text())['complete'])
