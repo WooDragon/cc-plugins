@@ -37,6 +37,24 @@ class ShotPipeline(unittest.TestCase):
    frames=fake_extract('',source,{'samples':[i/2 for i in range(images)],'index':n},self.root/f'frames{n}',None)
    p=analysis.make_packages(source,frames,[],self.root/f'packets{n}',size=images)[0];work.add_packet(out,source,read(p['path']),p)
   return out
+ def test_drain_waits_for_receipt_and_does_not_claim_queued(self):
+  out=self.packets(3);b=work.next_action(out,caps(),2)
+  self.assertEqual(work.next_action(out,caps(),9,drain=True)['next_action'],'recover_bind')
+  work.next_action(out,bundle_id=b['bundle_id'],native_agent_id='native-a');write_bundle(out,b)
+  self.assertEqual(work.next_action(out,caps(),9,drain=True)['next_action'],'wait')
+  self.assertTrue(all(work._ledger(out)['jobs'][j]['status']=='running' for j in b['jobs']))
+  work.next_action(out,bundle_id=b['bundle_id'],outcome='complete',reason='Matching synthetic FINAL')
+  result=work.next_action(out,caps(),9,drain=True)
+  self.assertEqual((result['next_action'],result['queued_segments']),('drain_complete',1))
+  self.assertEqual(len(work._ledger(out)['bundles']),1)
+  self.assertEqual(work.next_action(out,caps(),2)['next_action'],'spawn')
+ def test_drain_reports_missing_completed_result_before_handoff(self):
+  out=self.packets(1);b=work.next_action(out,caps(),2)
+  work.next_action(out,bundle_id=b['bundle_id'],native_agent_id='native-a')
+  work.next_action(out,bundle_id=b['bundle_id'],outcome='complete',reason='Matching synthetic FINAL')
+  self.assertEqual(work.next_action(out,caps(),9,drain=True)['next_action'],'root_correction')
+  write_bundle(out,b)
+  self.assertEqual(work.next_action(out,caps(),9,drain=True)['next_action'],'drain_complete')
  def test_failed_route_does_not_consume_advisory(self):
   out=self.packets(2);snapshot=caps();snapshot['host_capacity']={'evidence':'synthetic','effective_context_tokens':1000,'required_context_tokens':10000}
   bad=copy.deepcopy(snapshot);bad['models'][0]['reasoning_efforts']=['medium']

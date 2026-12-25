@@ -16,7 +16,7 @@ python scripts/vlog_daily_index.py shot-work --state LOCAL_STATE --native-capabi
 
 补采包只交max一次，同时写逐核心帧可见事实与跨帧变化，不另跑medium看同图。初筛完成但尚有未处置动态候选时`daily-package`明确阻断；复看导入后，日级Sol一次消费完整事实和`visual_changes`，独立地理/ROOT门槛保留。晚到地理补采仍使相关下游过期，定向修订。
 
-`shot-work`返回`spawn`时，只读短action的task_path和原样native_contract；ROOT真实创建worker，再记录真实canonical ID：
+`shot-work`返回`spawn`时，只读短action的task_path和原样native_contract；ROOT或明确授权且宿主支持的独立协调者真实创建worker，再记录真实canonical ID：
 
 ```text
 python scripts/vlog_daily_index.py shot-work --state LOCAL_STATE --bundle-id BUNDLE --native-agent-id ACTUAL_NATIVE_ID
@@ -78,3 +78,5 @@ python scripts/vlog_daily_index.py decide-supplement --state LOCAL_STATE --reque
 日级visual_changes必须逐条原样引用相应review_id中已接受的canonical change，描述/方向/亮暗、topic、claim_type、clip、证据、confidence与limits均不能借同一ID改写；叙事概括写独立summary。query复用visual_change须逐项匹配真实发布记录，不能只信输入kind；query读取仍允许旧edit_cue字段但新分析不产生它。活动缓存的本地/非同步/映射盘校验与init共用，query在任何目录、lock或input写入前拒绝原片目录。
 
 客观合同8本轮只做程序、合成流水线及旧冻结合同兼容验证，没有新增视觉模型试验；旧合同6的小样不作为合同8的真实视觉质量证明，失败实验7未保留。
+
+协调者交接沿[等待与协调者交接](vision-work.md)的真实回执和安全边界。排空时用 `shot-work --state LOCAL_STATE --drain`；独立检索复看使用 `shot_review.py next --output LOCAL_STATE --drain`。两者只处理已拥有的bundle及结果，不领取新段；`recover_bind`、实际完成回执、错误修复和原结果导入仍需完成。`drain_complete` 不表示排队段已完成或日级发布可进行。等待中的结果文件不证明原生turn结束。

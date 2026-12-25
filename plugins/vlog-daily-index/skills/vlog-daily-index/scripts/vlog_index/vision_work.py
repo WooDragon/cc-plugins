@@ -315,6 +315,11 @@ def run(args):
                 'native_turn_finished': blocked['turn_finished'],
                 'package_errors': blocked['package_errors'],
                 'note': 'Keep claims while native state is unknown; inspect this exact native turn/group and record actual completion only. Restore the original package and manifest identity to the expected paths/digest, then rerun vision-work and the original import-results validator. Unrecoverable originals remain incomplete; no abandon/adopt-changed-package permission is granted.'}
+        elif getattr(args, 'drain', False) and (
+                any(w['status'] in ('pending_bind', 'pending_followup', 'running')
+                    for w in ledger['workers'].values()) or
+                any(not c.get('group_id') for c in claims.values())):
+            action = _next(root, m, ledger, claims, args)
         elif awaiting:
             action = {'next_action': 'import_results', 'package_ids': awaiting,
                       'command': 'import-results', 'note': 'Use existing coordinator validator; wait if media holds the run lock.'}
@@ -358,6 +363,23 @@ def _next(root, m, ledger, claims, args):
             return {'next_action': 'retire_worker', 'worker_id': worker['id'],
                     'native_agent_id': worker['native_agent_id'], 'reason': worker['retire_reason'],
                     'note': 'Stop reusing this native worker; acknowledge actual native completion/closure, then re-read real free slots.'}
+    if getattr(args, 'drain', False):
+        active = [w for w in workers.values() if w['status'] == 'running']
+        legacy = sorted(pid for pid, c in claims.items() if not c.get('group_id'))
+        if active or legacy:
+            return {'next_action': 'wait', 'running_native_agent_ids': [w['native_agent_id'] for w in active],
+                    'active_groups': [_task(ledger['groups'][w['group_id']], w) for w in active if w.get('group_id')],
+                    'legacy_claims': legacy, 'reason': 'draining_owned_work',
+                    'note': 'For legacy claims, first confirm actual native completion and retain its evidence. After all grouped turns finish and all legacy native tasks are confirmed stopped, release only confirmed-stopped legacy package IDs with existing results, then validate using import-results; use --refresh for changed previously imported results after confirming all owners in scope stopped. Unknown owners remain claimed.'}
+        invalid = [p['id'] for p in m['packages'] if p['status'] == 'invalid' and not p.get('shot_review')]
+        if invalid: return {'next_action': 'root_correction', 'package_ids': invalid,
+                            'note': 'Existing retry-visual / import-results --refresh rules apply; no automatic retry.'}
+        for worker in workers.values():
+            if worker['status'] == 'idle':
+                worker.update(status='retire_required', retire_reason='coordinator_handoff')
+                return {'next_action': 'retire_worker', 'worker_id': worker['id'],
+                        'native_agent_id': worker['native_agent_id'], 'reason': worker['retire_reason']}
+        return {'next_action': 'drain_complete', 'note': 'No owned native work remains; queued packages are not claimed.'}
     invalid = [p['id'] for p in m['packages'] if p['status'] == 'invalid' and not p.get('shot_review')]
     if invalid: return {'next_action': 'root_correction', 'package_ids': invalid,
                         'note': 'Existing retry-visual / import-results --refresh rules apply; no automatic retry.'}

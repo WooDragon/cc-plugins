@@ -164,7 +164,7 @@ def _ingest(data):
                 if bundle.get('outcome')=='failed' and job.get('bundle_id')==bundle['id'] and job['status'] not in ('success','invalid'):job['status']='queued';job.pop('bundle_id',None)
     return errors
 
-def _next_action(output,capabilities=None,available=0,reserve=1,bundle_id=None,native_agent_id=None,outcome=None,reason=None):
+def _next_action(output,capabilities=None,available=0,reserve=1,bundle_id=None,native_agent_id=None,outcome=None,reason=None,drain=False):
     root=local_root(output);root.mkdir(parents=True,exist_ok=True)
     data=_ledger(root)
     # Native facts commit independently, before any task/image/other-job inspection.
@@ -179,6 +179,11 @@ def _next_action(output,capabilities=None,available=0,reserve=1,bundle_id=None,n
             if b.get('outcome') not in (None,outcome):raise ValueError('Conflicting native completion receipt')
             b.update(turn_finished=True,outcome=outcome,completion_evidence=reason)
         _save(root,data);return {'next_action':'next','receipt_saved':bundle_id}
+    if drain:
+        active=[b for b in data['bundles'].values() if not b.get('turn_finished')]
+        for b in active:
+            if not b.get('native_agent_id'):return {'next_action':'recover_bind',**_action(b),'rule':'Recover actual spawn receipt; unknown dispatch must not be sent again'}
+        if active:return {'next_action':'wait','active_bundles':[_action(b) for b in active],'rule':'Only actual matching native FINAL closes a turn; no timeout requeue'}
     errors=_ingest(data);_save(root,data)
     active=[b for b in data['bundles'].values() if not b.get('turn_finished')]
     for b in active:
@@ -194,7 +199,7 @@ def _next_action(output,capabilities=None,available=0,reserve=1,bundle_id=None,n
             j['status']='invalid';j['validation_error']=str(error);errors.append({'job_id':j['id'],'task_path':j['task_path'],'error':str(error)})
     _save(root,data)
     queued.sort(key=lambda j:(j['directory'],j['source_id'],j['start'],j['id']))
-    if queued and max(0,available-reserve)>0:
+    if queued and not drain and max(0,available-reserve)>0:
         if not capabilities:return {'next_action':'blocked','reason':'Current native Luna max/image capability snapshot required'}
         contract=vision.shot_dispatch_contract(capabilities);selected=[];images=0;directory=queued[0]['directory'];common=read(queued[0]['task_path'])['input']
         for j in queued:
@@ -212,13 +217,14 @@ def _next_action(output,capabilities=None,available=0,reserve=1,bundle_id=None,n
         _save(root,data);return {'next_action':'spawn',**_action(b),'recovery_required':errors}
     if errors:return {'next_action':'root_correction','errors':errors,'active_bundles':[_action(b) for b in active]}
     if active:return {'next_action':'wait','active_bundles':[_action(b) for b in active],'rule':'Only actual matching native FINAL closes a turn; no timeout requeue'}
+    if drain:return {'next_action':'drain_complete','queued_segments':len(queued)}
     if queued:return {'next_action':'wait_slots','queued_segments':len(queued)}
     return {'next_action':'complete','segments':len(data['jobs']),'cache_successes':sum(j['status']=='success' for j in data['jobs'].values())}
 
-def next_action(output,capabilities=None,available=0,reserve=1,bundle_id=None,native_agent_id=None,outcome=None,reason=None):
+def next_action(output,capabilities=None,available=0,reserve=1,bundle_id=None,native_agent_id=None,outcome=None,reason=None,drain=False):
     root=local_root(output);root.mkdir(parents=True,exist_ok=True)
     with RunLock(root):
-        result=_next_action(output,capabilities,available,reserve,bundle_id,native_agent_id,outcome,reason)
+        result=_next_action(output,capabilities,available,reserve,bundle_id,native_agent_id,outcome,reason,drain)
         fresh=[]
         if bundle_id is None and isinstance(capabilities,dict):
             # Optional diagnostics use the post-action state under this same lock.
