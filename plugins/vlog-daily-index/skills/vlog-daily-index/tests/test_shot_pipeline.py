@@ -37,6 +37,23 @@ class ShotPipeline(unittest.TestCase):
    frames=fake_extract('',source,{'samples':[i/2 for i in range(images)],'index':n},self.root/f'frames{n}',None)
    p=analysis.make_packages(source,frames,[],self.root/f'packets{n}',size=images)[0];work.add_packet(out,source,read(p['path']),p)
   return out
+ def test_failed_route_does_not_consume_advisory(self):
+  out=self.packets(2);snapshot=caps();snapshot['host_capacity']={'evidence':'synthetic','effective_context_tokens':1000,'required_context_tokens':10000}
+  bad=copy.deepcopy(snapshot);bad['models'][0]['reasoning_efforts']=['medium']
+  with self.assertRaises(ValueError):work.next_action(out,bad,2)
+  self.assertTrue(work.next_action(out,snapshot,2).get('advisories'))
+ def test_completed_shots_do_not_report_capacity_demand(self):
+  out=self.packets(2);b=work.next_action(out,caps(),2)
+  work.next_action(out,bundle_id=b['bundle_id'],native_agent_id='native-test');write_bundle(out,b)
+  work.next_action(out,bundle_id=b['bundle_id'],outcome='complete',reason='Synthetic FINAL')
+  snapshot=caps();snapshot['host_capacity']={'evidence':'synthetic','effective_context_tokens':1000,'required_context_tokens':10000}
+  action=work.next_action(out,snapshot,2);self.assertEqual(action['next_action'],'complete');self.assertNotIn('advisories',action)
+ def test_shot_spawn_uses_one_lock_even_with_advisory(self):
+  out=self.packets(2);snapshot=caps();snapshot['host_capacity']={'evidence':'synthetic','hard_total_workers':1,'desired_total_workers':4}
+  lock=work.RunLock
+  with patch.object(work,'RunLock',wraps=lock) as acquired:
+   action=work.next_action(out,snapshot,2)
+  self.assertEqual(action['next_action'],'spawn');self.assertEqual(acquired.call_count,1)
  def test_full_two_segment_budget_unknown_and_partial_completion_recovery(self):
   out=self.packets(2);b=work.next_action(out,caps(),2);self.assertEqual((b['next_action'],b['images'],len(b['jobs'])),('spawn',34,2))
   thin=read(b['task_path']);self.assertEqual(thin['instructions'],shot.INSTRUCTIONS+work.BUNDLE_INSTRUCTIONS);self.assertNotIn('result_schema',thin['members'][0]);self.assertNotIn('sha256',thin['members'][0]['frames'][0]);self.assertNotIn('preview',thin['members'][0]['frames'][0]);self.assertEqual(thin['members'][0]['requires_facts'],True);self.assertEqual(thin['members'][0]['program_pixel_cues']['columns'],['to_frame_1based','dB','R']);self.assertEqual(len(thin['members'][0]['program_pixel_cues']['adjacent_rows']),16)
@@ -50,6 +67,26 @@ class ShotPipeline(unittest.TestCase):
   self.assertEqual(work.next_action(out,caps(),9)['next_action'],'wait')
   with self.assertRaises(ValueError):work.require_finished(out)
   work.next_action(out,bundle_id=c['bundle_id'],outcome='complete',reason='Synthetic matching final');self.assertEqual(work.next_action(out)['next_action'],'complete');work.require_finished(out)
+ def test_shot_entry_capacity_total_slot_boundaries(self):
+  for hard,count,evidence,expected in [(3,4,True,True),(4,4,True,False),(3,2,True,False),(3,4,False,False),(4,4,True,False)]:
+   with self.subTest(hard=hard,count=count,evidence=evidence), tempfile.TemporaryDirectory() as td:
+    old=self.root;self.root=Path(td)
+    try:
+     out=self.packets(count);snapshot=caps()
+     if evidence:snapshot['host_capacity']={'evidence':'Synthetic report','hard_total_workers':hard,'desired_total_workers':4}
+     action=work.next_action(out,snapshot,0)
+     self.assertEqual(bool(action.get('advisories')),expected);self.assertEqual(action['next_action'],'wait_slots')
+    finally:self.root=old
+ def test_shot_capacity_advisory_is_nonblocking_and_deduplicated(self):
+  out=self.packets(4);snapshot=caps();snapshot['host_capacity']={'evidence':'Synthetic host report','effective_context_tokens':100000,'required_context_tokens':150000}
+  first=work.next_action(out,snapshot,2);self.assertEqual(first['next_action'],'spawn');self.assertEqual(len(first['advisories']),1)
+  self.assertNotIn('advisories',work.next_action(out,snapshot,2))
+ def test_optional_malformed_source_does_not_break_shot_wait(self):
+  out=self.packets(1);snapshot=caps();b=work.next_action(out,snapshot,2)
+  for source in (None,[], 'bad'):
+   bad={'source':source,'host_capacity':{'evidence':'synthetic'}}
+   self.assertEqual(work.next_action(out,bad,0)['next_action'],'recover_bind')
+  self.assertEqual(work._ledger(out)['bundles'][b['bundle_id']]['status'],'reserved')
  def test_running_result_is_not_accepted_until_native_final(self):
   out=self.packets(1);b=work.next_action(out,caps(),2)
   work.next_action(out,bundle_id=b['bundle_id'],native_agent_id='native-test');write_bundle(out,b)
