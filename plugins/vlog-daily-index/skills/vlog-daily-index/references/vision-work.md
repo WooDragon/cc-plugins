@@ -43,4 +43,4 @@ worker一组在途；导入全部成功并收到真实turn完成回执后才能�
 
 新协调者使用宿主支持的独立 `fork_turns=none`，最小交接只含run/state路径、当前阶段、必要未决项与证据引用；从原CLI和持久状态重新核实，历史摘要和计数不是运行事实。常规成功回执只回标识、状态和结果路径；完整结果留原文件，错误、恢复和能力提示不可省略。阶段业务裁决及发布门禁仍归ROOT。
 
-旧 `legacy_claims` 的排空：先由宿主确认对应原生任务确已结束并保留证据；全部group结束后，用原 `import-results` 校验已有结果，按原纠错规则处理错误。随后只对已确认停止的包执行 `vision-queue --state RUN_STATE --available-workers ACTUAL_FREE --release PACKAGE_ID`，再重新 `vision-work --drain`。旧release入口不接收证据参数，须由宿主保存证据；原生状态未知时保留claim。仍有未完成group时原导入门禁可能阻断，先排空group，不绕过门禁。
+旧 `legacy_claims` 的排空：先由宿主确认对应原生任务确已结束并保留证据；全部group结束后，确认该旧包已有结果，且对应原生任务确已停止，再对该包执行 `vision-queue --state RUN_STATE --available-workers ACTUAL_FREE --release PACKAGE_ID`；随后用原 `import-results` 校验。此前已导入而末稿有改写时，在确认同一来源范围内其他原生任务均已停止后，按来源使用 `import-results --refresh` 复验。按原纠错规则处理错误，再重新 `vision-work --drain`。没有结果的旧包继续保留claim，不能因排空而释放后重派。旧release入口不接收证据参数，须由宿主保存证据；原生状态未知时保留claim。仍有未完成group时原导入门禁可能阻断，先排空group，不绕过门禁。

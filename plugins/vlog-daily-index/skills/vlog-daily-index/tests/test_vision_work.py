@@ -61,6 +61,16 @@ def finish(state, caps, action):
 
 
 class VisualWork(unittest.TestCase):
+    def test_drain_waits_for_legacy_owner_before_invalid_correction(self):
+        with tempfile.TemporaryDirectory() as td:
+            state,caps=setup(Path(td), [('s','a',0,2)])
+            m=store.read(state/'manifest.json'); p=m['packages'][0]; p['status']='invalid';store.dump(state/'manifest.json',m)
+            root=state/'vision-dispatch';root.mkdir(exist_ok=True)
+            store.dump(root/'claims.json',{p['id']:{'worker':'legacy-worker'}})
+            action=next_work(state,caps,'--drain')
+            self.assertEqual(action['next_action'],'wait');self.assertEqual(action['legacy_claims'],[p['id']])
+            self.assertIn('confirm',action['note']);self.assertTrue((root/'claims.json').exists())
+
     def test_group_agent_route_and_followup_keep_declared_role_over_session_preference(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td); state,_=setup(root, [('s','a',i*20,11) for i in range(2)])
