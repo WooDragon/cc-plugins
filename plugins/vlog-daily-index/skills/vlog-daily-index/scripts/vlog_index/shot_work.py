@@ -150,7 +150,7 @@ def _ingest(data):
                 if job['status']=='success':
                     record=read(job['accepted_path'])
                     if shot.validated_record(record['task_path'],record['result_path'])!=record:raise ValueError('Cached accepted shot result changed')
-                elif path.exists():
+                elif bundle.get('turn_finished') and path.exists():
                     result=shot.validate(job['task_path'],path);job.update(status='success',accepted_path=result['accepted_path'])
                 elif bundle.get('turn_finished') and bundle.get('outcome')=='complete':
                     raise ValueError('Native reported complete but this member result is missing; recover the original result, do not redispatch')

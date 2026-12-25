@@ -128,6 +128,8 @@ class State:
         return None if not row else {'status':row[0], 'payload':json.loads(row[1])}
     def close(self): self.db.close()
 
+class LockBusyError(RuntimeError): pass
+
 class ServiceLock:
     """OS lock held through the entire HTTP request; released on process death."""
     def __init__(self, root, service):
@@ -146,8 +148,12 @@ class ServiceLock:
             else:
                 import fcntl
                 fcntl.flock(self.f,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        except OSError:
-            self.f.close(); raise RuntimeError('ASR service is already owned by another local process')
+        except OSError as error:
+            import errno
+            self.f.close()
+            if error.errno in (errno.EACCES,errno.EAGAIN,errno.EWOULDBLOCK):
+                raise LockBusyError('Lock is already owned by another local process') from error
+            raise
         return self
     def __exit__(self,*args): self.f.close()
 
