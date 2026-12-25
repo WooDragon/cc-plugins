@@ -37,6 +37,23 @@ class ShotPipeline(unittest.TestCase):
    frames=fake_extract('',source,{'samples':[i/2 for i in range(images)],'index':n},self.root/f'frames{n}',None)
    p=analysis.make_packages(source,frames,[],self.root/f'packets{n}',size=images)[0];work.add_packet(out,source,read(p['path']),p)
   return out
+ def test_standalone_cli_drain_preserves_unclaimed_segments(self):
+  out=self.packets(3);capfile=self.root/'caps.json';dump(capfile,caps())
+  script=Path(__file__).resolve().parents[1]/'scripts'/'shot_review.py'
+  def run(*args):
+   proc=subprocess.run([sys.executable,str(script),'next','--output',str(out),*map(str,args)],capture_output=True,text=True,check=True)
+   return json.loads(proc.stdout)
+  import sys
+  drained=run('--drain','--native-capabilities',capfile,'--available-workers',9)
+  self.assertEqual((drained['next_action'],drained['queued_segments']),('drain_complete',3));self.assertEqual(len(work._ledger(out)['bundles']),0)
+  b=run('--native-capabilities',capfile,'--available-workers',2);self.assertEqual(b['next_action'],'spawn')
+  self.assertEqual(run('--drain')['next_action'],'recover_bind')
+  run('--bundle-id',b['bundle_id'],'--native-agent-id','native-test');write_bundle(out,b)
+  self.assertEqual(run('--drain')['next_action'],'wait')
+  run('--bundle-id',b['bundle_id'],'--outcome','complete','--reason','Synthetic FINAL')
+  drained=run('--drain','--native-capabilities',capfile,'--available-workers',9)
+  self.assertEqual((drained['next_action'],drained['queued_segments']),('drain_complete',1));self.assertEqual(len(work._ledger(out)['bundles']),1)
+  self.assertEqual(run('--native-capabilities',capfile,'--available-workers',2)['next_action'],'spawn')
  def test_drain_waits_for_receipt_and_does_not_claim_queued(self):
   out=self.packets(3);b=work.next_action(out,caps(),2)
   self.assertEqual(work.next_action(out,caps(),9,drain=True)['next_action'],'recover_bind')
