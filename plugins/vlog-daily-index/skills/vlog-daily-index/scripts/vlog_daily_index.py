@@ -736,8 +736,10 @@ def shot_work_action(args):
     result=shot_work.next_action(root,read(args.native_capabilities) if args.native_capabilities else None,args.available_workers,args.reserve_sol,args.bundle_id,args.native_agent_id,args.outcome,args.reason)
     if args.bundle_id:return result
     m=load(args)
-    if shot_supplement.import_successes(m):
-        import_results(SimpleNamespace(state=args.state,source_id=None,refresh=False),m,auto=True)
+    if shot_supplement.import_successes(m): save(m)
+    imported=import_results(SimpleNamespace(state=args.state,source_id=None,refresh=False),m,auto=True)
+    if imported.get('deferred') and result.get('next_action') in ('complete','drain_complete'):
+        return {'next_action':'next','reason':'vision_dispatch_lock_busy', 'note':'Retry result import after the dispatch lock is available.'}
     return result
 
 

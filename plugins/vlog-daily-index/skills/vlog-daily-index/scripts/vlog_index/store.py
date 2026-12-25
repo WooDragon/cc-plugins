@@ -148,8 +148,12 @@ class ServiceLock:
             else:
                 import fcntl
                 fcntl.flock(self.f,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        except OSError:
-            self.f.close(); raise LockBusyError('Lock is already owned by another local process')
+        except OSError as error:
+            import errno
+            self.f.close()
+            if error.errno in (errno.EACCES,errno.EAGAIN,errno.EWOULDBLOCK):
+                raise LockBusyError('Lock is already owned by another local process') from error
+            raise
         return self
     def __exit__(self,*args): self.f.close()
 

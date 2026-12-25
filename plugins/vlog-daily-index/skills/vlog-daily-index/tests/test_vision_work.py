@@ -61,6 +61,27 @@ def finish(state, caps, action):
 
 
 class VisualWork(unittest.TestCase):
+    def test_shot_action_saves_records_and_retries_after_lock_contention(self):
+        from types import SimpleNamespace
+        from vlog_index import shot_work, shot_supplement
+        from vlog_index.store import RunLock
+        with tempfile.TemporaryDirectory() as td:
+            state,caps=setup(Path(td), [('s','a',0,2)])
+            args=SimpleNamespace(state=state,source_id=None,bundle_id=None,native_capabilities=None,available_workers=0,reserve_sol=1,native_agent_id=None,outcome=None,reason=None)
+            def imported(m): m['shot_records']={'synthetic':{'value':1}}; return True
+            with patch.object(shot_work,'next_action',return_value={'next_action':'complete'}), patch.object(shot_supplement,'import_successes',side_effect=imported), RunLock(state/'vision-dispatch'):
+                self.assertEqual(cli.shot_work_action(args)['next_action'],'next')
+            self.assertEqual(store.read(state/'manifest.json')['shot_records']['synthetic']['value'],1)
+
+    def test_lock_io_failure_is_not_classified_as_contention(self):
+        import errno, os
+        if os.name=='nt': self.skipTest('POSIX flock error injection')
+        from vlog_index.store import RunLock
+        with tempfile.TemporaryDirectory() as td, patch('fcntl.flock',side_effect=OSError(errno.EIO,'synthetic I/O failure')):
+            with self.assertRaises(OSError) as ctx:
+                with RunLock(Path(td)): pass
+            self.assertEqual(ctx.exception.errno,errno.EIO)
+
     def test_automatic_import_defers_when_dispatch_lock_busy(self):
         from types import SimpleNamespace
         from vlog_index.store import RunLock
