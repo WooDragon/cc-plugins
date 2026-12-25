@@ -216,8 +216,11 @@ def capacity_advisories(snapshot, waiting, reserve, worker_demand=None):
     if type(effective) is int and type(needed) is int and 0<effective<needed:
         warnings.append(('context',f'Effective context {effective} tokens is below the estimated need {needed}; work may require additional continuation. Use a larger supported window or continue with a compact handoff.'))
     total=facts.get('hard_total_workers'); target=facts.get('desired_total_workers')
-    if type(total) is int and type(target) is int and 0<total<target and target>reserve and (len(waiting) if worker_demand is None else worker_demand)>=target-reserve:
-        warnings.append(('concurrency',f'Host hard limit {total} workers is below desired {target}, including {reserve} reserved; pending work may take longer. Increase the supported host limit if available, or continue with the current limit.'))
+    demand=len(waiting) if worker_demand is None else worker_demand
+    if type(total) is int and type(target) is int and type(demand) is int and total>0 and target>1+reserve and demand>0:
+        needed_slots=min(target,1+reserve+demand)
+        if needed_slots>total:
+            warnings.append(('concurrency',f'Host hard limit {total} total slots is below current need {needed_slots} (target {target}, including 1 coordinator and {reserve} reserved); pending work may take longer. Increase the supported host limit if available, or continue with the current limit.'))
     return warnings
 
 

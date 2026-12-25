@@ -50,6 +50,16 @@ class ShotPipeline(unittest.TestCase):
   self.assertEqual(work.next_action(out,caps(),9)['next_action'],'wait')
   with self.assertRaises(ValueError):work.require_finished(out)
   work.next_action(out,bundle_id=c['bundle_id'],outcome='complete',reason='Synthetic matching final');self.assertEqual(work.next_action(out)['next_action'],'complete');work.require_finished(out)
+ def test_shot_entry_capacity_total_slot_boundaries(self):
+  for hard,count,evidence,expected in [(3,4,True,True),(4,4,True,False),(3,2,True,False),(3,4,False,False),(4,4,True,False)]:
+   with self.subTest(hard=hard,count=count,evidence=evidence), tempfile.TemporaryDirectory() as td:
+    old=self.root;self.root=Path(td)
+    try:
+     out=self.packets(count);snapshot=caps()
+     if evidence:snapshot['host_capacity']={'evidence':'Synthetic report','hard_total_workers':hard,'desired_total_workers':4}
+     action=work.next_action(out,snapshot,0)
+     self.assertEqual(bool(action.get('advisories')),expected);self.assertEqual(action['next_action'],'wait_slots')
+    finally:self.root=old
  def test_shot_capacity_advisory_is_nonblocking_and_deduplicated(self):
   out=self.packets(4);snapshot=caps();snapshot['host_capacity']={'evidence':'Synthetic host report','effective_context_tokens':100000,'required_context_tokens':150000}
   first=work.next_action(out,snapshot,2);self.assertEqual(first['next_action'],'spawn');self.assertEqual(len(first['advisories']),1)

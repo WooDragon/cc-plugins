@@ -84,7 +84,25 @@ class VisualWork(unittest.TestCase):
         snapshot={'source':{'kind':'current_session_native_tool','session_id':'synthetic'},
                   'host_capacity':{'evidence':'synthetic','hard_total_workers':1,'desired_total_workers':4}}
         self.assertEqual(len(vision_work.capacity_advisories(snapshot,[1]*3,1,3)),1)
+        self.assertEqual(len(vision_work.capacity_advisories(snapshot,[1]*2,1,2)),1)
+        snapshot['host_capacity']['hard_total_workers']=3
+        self.assertEqual(len(vision_work.capacity_advisories(snapshot,[1]*2,1,2)),1)
+        self.assertEqual(vision_work.capacity_advisories(snapshot,[1],1,1),[])
+        snapshot['host_capacity']['hard_total_workers']=4
         self.assertEqual(vision_work.capacity_advisories(snapshot,[1]*2,1,2),[])
+        snapshot['host_capacity']['desired_total_workers']=100
+        self.assertEqual(len(vision_work.capacity_advisories(snapshot,[1]*3,1,3)),1)
+
+    def test_visual_entry_capacity_total_slot_boundaries(self):
+        for hard, count, evidence, expected in [(3,2,True,True),(4,2,True,False),(3,1,True,False),(3,2,False,False),(4,2,True,False)]:
+            with self.subTest(hard=hard,count=count,evidence=evidence), tempfile.TemporaryDirectory() as td:
+                state,caps=setup(Path(td), [('s','a',i*20,11) for i in range(count)])
+                value=store.read(caps)
+                if evidence: value['host_capacity']={'evidence':'Synthetic report','hard_total_workers':hard,'desired_total_workers':4}
+                store.dump(caps,value)
+                action=next_work(state,caps,free=0)
+                self.assertEqual(bool(action.get('advisories')),expected)
+                self.assertEqual(action['next_action'],'wait')
 
     def test_capacity_advisories_use_evidence_and_deduplicate(self):
         with tempfile.TemporaryDirectory() as td:
@@ -101,7 +119,7 @@ class VisualWork(unittest.TestCase):
     def test_capacity_advisory_rejects_unknown_and_small_queue(self):
         self.assertEqual(vision_work.capacity_advisories({},[1]*10,1),[])
         snapshot={'source':{'kind':'current_session_native_tool','session_id':'synthetic'},
-                  'host_capacity':{'evidence':'synthetic','hard_total_workers':2,'desired_total_workers':4}}
+                  'host_capacity':{'evidence':'synthetic','hard_total_workers':3,'desired_total_workers':4}}
         self.assertEqual(vision_work.capacity_advisories(snapshot,[1],1),[])
 
     def test_group_agent_route_and_followup_keep_declared_role_over_session_preference(self):
