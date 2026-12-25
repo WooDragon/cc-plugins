@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from test_concurrency import fixture, invoke, native_capabilities, store
+from test_concurrency import fixture, invoke, native_capabilities, store, cli
 from vlog_index import vision_work
 from test_vision_route import claude_agent
 
@@ -61,6 +61,97 @@ def finish(state, caps, action):
 
 
 class VisualWork(unittest.TestCase):
+    def test_shot_action_saves_records_and_retries_after_lock_contention(self):
+        from types import SimpleNamespace
+        from vlog_index import shot_work, shot_supplement
+        from vlog_index.store import RunLock
+        with tempfile.TemporaryDirectory() as td:
+            state,caps=setup(Path(td), [('s','a',0,2)])
+            args=SimpleNamespace(state=state,source_id=None,bundle_id=None,native_capabilities=None,available_workers=0,reserve_sol=1,native_agent_id=None,outcome=None,reason=None)
+            def imported(m): m['shot_records']={'synthetic':{'value':1}}; return True
+            with patch.object(shot_work,'next_action',return_value={'next_action':'complete'}), patch.object(shot_supplement,'import_successes',side_effect=imported), RunLock(state/'vision-dispatch'):
+                self.assertEqual(cli.shot_work_action(args)['next_action'],'next')
+            self.assertEqual(store.read(state/'manifest.json')['shot_records']['synthetic']['value'],1)
+
+    def test_lock_io_failure_is_not_classified_as_contention(self):
+        import errno, os
+        if os.name=='nt': self.skipTest('POSIX flock error injection')
+        from vlog_index.store import RunLock
+        with tempfile.TemporaryDirectory() as td, patch('fcntl.flock',side_effect=OSError(errno.EIO,'synthetic I/O failure')):
+            with self.assertRaises(OSError) as ctx:
+                with RunLock(Path(td)): pass
+            self.assertEqual(ctx.exception.errno,errno.EIO)
+
+    def test_automatic_import_defers_when_dispatch_lock_busy(self):
+        from types import SimpleNamespace
+        from vlog_index.store import RunLock
+        with tempfile.TemporaryDirectory() as td:
+            state,caps=setup(Path(td), [('s','a',0,2)])
+            with RunLock(state/'vision-dispatch'):
+                response=cli.import_results(SimpleNamespace(state=state,source_id=None,refresh=False),auto=True)
+                self.assertEqual(response['deferred'],'vision_dispatch_lock_busy')
+                with self.assertRaises(store.LockBusyError):
+                    cli.import_results(SimpleNamespace(state=state,source_id=None,refresh=False))
+
+    def test_automatic_import_defers_legacy_claim_but_manual_import_is_preserved(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as td:
+            state,caps=setup(Path(td), [('s','a',0,2)])
+            m=store.read(state/'manifest.json'); member=m['packages'][0]
+            root=state/'vision-dispatch'; root.mkdir(exist_ok=True)
+            store.dump(root/'claims.json',{member['id']:{'worker':'legacy'}})
+            result({'package_id':member['id'],'package_path':member['path'],'result_path':member['result_path']})
+            args=SimpleNamespace(state=state,source_id=None,refresh=False)
+            self.assertEqual(cli.import_results(args,auto=True)['imported'],[])
+            self.assertEqual(cli.import_results(args)['imported'],[member['id']])
+
+    def test_import_freezes_existing_candidates_before_ledger_snapshot(self):
+        with tempfile.TemporaryDirectory() as td:
+            state,caps=setup(Path(td), [('s','a',0,2)])
+            action=next_work(state,caps); bind(state,action)
+            original=vision_work.recover
+            def write_during_snapshot(root):
+                result(action['members'][0])
+                return original(root)
+            with patch.object(vision_work,'recover',side_effect=write_during_snapshot):
+                self.assertEqual(invoke('import-results','--state',state)['imported'],[])
+            self.assertEqual(store.read(state/'manifest.json')['packages'][0]['status'],'waiting_ai')
+
+    def test_finished_group_with_changed_original_is_not_imported(self):
+        with tempfile.TemporaryDirectory() as td:
+            state,caps=setup(Path(td), [('s','a',0,2)])
+            action=next_work(state,caps); bind(state,action); result(action['members'][0]); report(state,action)
+            path=Path(action['members'][0]['package_path']); original=store.read(path)
+            changed=dict(original); changed['instructions']='changed'; store.dump(path,changed)
+            self.assertEqual(invoke('import-results','--state',state)['imported'],[])
+            self.assertEqual(store.read(state/'manifest.json')['packages'][0]['status'],'waiting_ai')
+            self.assertEqual(next_work(state,caps)['next_action'],'root_package_recovery')
+            store.dump(path,original)
+            self.assertEqual(invoke('import-results','--state',state)['imported'],[action['members'][0]['package_id']])
+
+    def test_import_recovers_transaction_before_checking_group(self):
+        with tempfile.TemporaryDirectory() as td:
+            state,caps=setup(Path(td), [('s','a',0,2)])
+            action=next_work(state,caps); bind(state,action); result(action['members'][0])
+            root=state/'vision-dispatch'
+            store.dump(root/'transaction.json',{'claims':store.read(root/'claims.json'),'ledger':store.read(root/'groups.json')})
+            (root/'groups.json').unlink()
+            self.assertEqual(invoke('import-results','--state',state)['imported'],[])
+            self.assertFalse((root/'transaction.json').exists())
+            self.assertEqual(store.read(state/'manifest.json')['packages'][0]['status'],'waiting_ai')
+
+    def test_running_draft_waits_for_native_final_before_import(self):
+        with tempfile.TemporaryDirectory() as td:
+            state,caps=setup(Path(td), [('s','a',0,2)])
+            action=next_work(state,caps); bind(state,action)
+            member=action['members'][0]; result(member,valid=False)
+            self.assertNotEqual(next_work(state,caps)['next_action'],'import_results')
+            self.assertEqual(invoke('import-results','--state',state)['imported'],[])
+            self.assertEqual(store.read(state/'manifest.json')['packages'][0]['status'],'waiting_ai')
+            result(member); report(state,action)
+            self.assertEqual(next_work(state,caps)['next_action'],'import_results')
+            self.assertEqual(invoke('import-results','--state',state)['imported'],[member['package_id']])
+
     def test_group_agent_route_and_followup_keep_declared_role_over_session_preference(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td); state,_=setup(root, [('s','a',i*20,11) for i in range(2)])
@@ -221,12 +312,12 @@ class VisualWork(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             state,caps=setup(Path(td), [('s','a',0,3)])
             action=next_work(state,caps); bind(state,action); result(action['members'][0],False)
+            report(state,action,'failed')
             imported=invoke('import-results','--state',state)
             self.assertIn('Every supplied image', imported['errors'][0]['error'])
             bad_path=Path(action['members'][0]['result_path']); before=bad_path.read_bytes()
             with self.assertRaises(ValueError): invoke('retry-visual','--state',state,'--package-id','p000','--reason','Correction evidence')
             self.assertEqual(before,bad_path.read_bytes())
-            report(state,action,'failed')
             retired=next_work(state,caps)
             next_work(state,None,'--retire-confirmed',retired['worker_id'],'--reason','Stopped')
             self.assertEqual(next_work(state,caps)['next_action'],'root_correction')
@@ -329,6 +420,8 @@ class VisualWork(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'Native visual turns'):
                 invoke('publish','--state',state)
             report(state,action)
+            self.assertEqual(next_work(state,caps)['next_action'],'import_results')
+            invoke('import-results','--state',state)
             retired=next_work(state,caps)
             self.assertEqual(retired['reason'],'visual_queue_drained')
             next_work(state,None,'--retire-confirmed',retired['worker_id'],'--reason','Native completion verified')
