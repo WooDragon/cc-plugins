@@ -228,7 +228,7 @@ def next_action(output,capabilities=None,available=0,reserve=1,bundle_id=None,na
         demand=[None]*((len(pending)+1)//2)
         seen=data.setdefault('capacity_advisories_seen',[]);fresh=[]
         session=capabilities.get('source',{}).get('session_id')
-        for kind,message in capacity_advisories(capabilities,demand,reserve):
+        for kind,message in capacity_advisories(capabilities,pending,reserve,len(demand)):
             key=digest([session,kind,message])
             if key not in seen:seen.append(key);fresh.append(message)
         if fresh:result['advisories']=fresh;_save(root,data)
