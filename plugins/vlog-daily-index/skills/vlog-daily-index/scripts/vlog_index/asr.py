@@ -17,6 +17,7 @@ def parse_events(events, protocol):
         raw.append({'event':event,'data':data})
         if data=='[DONE]' and protocol.get('done_sentinel'):
             finished=True; continue
+        if finished: raise UnknownServerState('Received record after terminal event')
         try: obj=json.loads(data)
         except ValueError as e: raise UnknownServerState('Invalid stream record') from e
         if not isinstance(obj,dict): raise UnknownServerState('Stream record must be an object')
@@ -35,6 +36,8 @@ def parse_events(events, protocol):
     if not finished or final is None: raise UnknownServerState('Stream ended without verified final event')
     field=protocol.get('text_field','text')
     if field not in final: raise UnknownServerState('Final event lacks verified text field')
+    if protocol.get('text_mode')!='deltas_before_final' and not isinstance(final[field],str):
+        raise UnknownServerState('Final event lacks verified text field')
     text=''.join(deltas) if protocol.get('text_mode')=='deltas_before_final' else final[field]
     return {'text':text, 'raw_final':final,'events':raw,'precision':protocol.get('precision','chunk')}
 
@@ -96,6 +99,10 @@ class ASRClient:
                 dump(raw_output,{**result,'complete':True,'seconds':time.monotonic()-started})
                 dump(self.gate,{'status':'idle','completed':time.time()})
                 return result
+            except UnicodeDecodeError as e:
+                dump(raw_output,{'events':events,'complete':False,'error':str(e)})
+                dump(self.gate,{'status':'unknown','error':str(e),'raw_output':str(raw_output)})
+                raise UnknownServerState('Invalid UTF-8 response') from e
             except ValueError: raise
             except (httpx.ConnectError,httpx.ConnectTimeout) as e:
                 dump(self.gate,{'status':'not_accepted','error':str(e)}); raise

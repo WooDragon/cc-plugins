@@ -67,6 +67,18 @@ class PreviewBoundaries(unittest.TestCase):
 @unittest.skipUnless(os.environ.get('VLOG_TEST_FFMPEG') and os.environ.get('VLOG_TEST_FFPROBE'),
                      'Set media tools for synthetic LUT integration')
 class SyntheticPreview(unittest.TestCase):
+    def test_changed_preview_rejects_before_overwriting_real_frame(self):
+        from test_concurrency import cli
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td); source_path=root/'A7CR_SLOG3CINE_01.MP4'; lut=root/'inverse.cube'; cube(lut,True)
+            media.command([os.environ['VLOG_TEST_FFMPEG'],'-v','error','-f','lavfi','-i','color=c=red:s=64x48:r=4:d=2','-c:v','mpeg4','-an','-y',source_path])
+            source=media.probe(source_path,os.environ['VLOG_TEST_FFPROBE'],root)
+            old={'applied':False}; frames=media.extract_block(os.environ['VLOG_TEST_FFMPEG'],source,source['blocks'][0],root/'frames',{'backend':'cpu'},preview=old)
+            before=Path(frames[0]['path']).read_bytes()
+            manifest={'frames':frames,'config':{'preview_luts':{'A7CR:SLOG3CINE':str(lut)}}}
+            with self.assertRaisesRegex(ValueError,'create a new run'): cli.checked_preview(manifest,source)
+            self.assertEqual(Path(frames[0]['path']).read_bytes(),before)
+
     def test_synthetic_lut_changes_preview_without_changing_pts(self):
         from PIL import Image, ImageStat
         ffmpeg = os.environ['VLOG_TEST_FFMPEG']; ffprobe = os.environ['VLOG_TEST_FFPROBE']

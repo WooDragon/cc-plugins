@@ -207,6 +207,17 @@ def stable_block_packages(m,source,block,gps_data):
     dump(Path(m['state_dir'])/'ready-packages.json',[p for p in m['packages'] if p['status']=='waiting_ai']); save(m)
     return created
 
+def checked_preview(m, source):
+    """Do not rewrite existing frame paths under a changed preview transform."""
+    preview=media.preview_spec(source,m['config'].get('preview_luts'))
+    def identity(spec):
+        if not spec or not spec.get('applied'): return (False,)
+        return (True,spec.get('device'),spec.get('log_token'),spec.get('lut_sha256'),spec.get('parameters'))
+    existing=[f.get('preview') for f in m.get('frames',[]) if f.get('source_id')==source['id']]
+    if existing and any(identity(old)!=identity(preview) for old in existing):
+        raise ValueError('Preview transform changed for existing frames; preserve this run and create a new run for the new preview')
+    return preview
+
 def prepare(args):
     m=load(args)
     analysis.validate_itinerary(m.get('itinerary',{}).get('data'))
@@ -214,7 +225,7 @@ def prepare(args):
     state=State(m['state_dir']); completed=0
     try:
         for source in selected_sources(m,args):
-            preview=media.preview_spec(source,m['config'].get('preview_luts')); source['preview']=preview
+            preview=checked_preview(m,source); source['preview']=preview
             skip=asr.audio_plan(source)
             if skip['status'] in ('skipped_drone','no_audio'):
                 m['transcription'][source['id']]={'status':skip['status'],'segments':[],'requests':0}
@@ -382,7 +393,7 @@ def _continue_day_parallel(args):
         raise RuntimeError(json.dumps(errors,ensure_ascii=False))
     try:
         for source in selected_sources(m,args):
-            source['preview']=media.preview_spec(source,m['config'].get('preview_luts')); plan=asr.audio_plan(source)
+            source['preview']=checked_preview(m,source); plan=asr.audio_plan(source)
             entry=m['transcription'].setdefault(source['id'],{'status':plan['status'],'precision':'chunk','segments':[]})
             blocks=m.setdefault('audio_blocks',{}).setdefault(source['id'],[])
             blocks[:]=[b for b in blocks if media.valid_audio(b['path'],b['end']-b['start'])]
@@ -515,7 +526,7 @@ def _continue_day_serial(args):
     try:
         with ThreadPoolExecutor(max_workers=1) as media_pool, ThreadPoolExecutor(max_workers=1) as asr_pool:
             for source in selected_sources(m,args):
-                source['preview']=media.preview_spec(source,m['config'].get('preview_luts'))
+                source['preview']=checked_preview(m,source)
                 if pause.exists(): m['status']='paused'; save(m); break
                 plan=asr.audio_plan(source); entry=m['transcription'].setdefault(source['id'],{'status':plan['status'],'precision':'chunk','segments':[]})
                 audio_jobs=[]; waiting_audio=[]; media_jobs=[]
