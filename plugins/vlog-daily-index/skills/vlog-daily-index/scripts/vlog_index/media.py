@@ -35,7 +35,7 @@ def parse_rate(raw):
 def preview_spec(source,mapping=None):
     """Only trusted DIT device/token pairs select an explicit local technical LUT."""
     tokens=re.split(r'[_\s.\-]+',Path(source.get('relative_path',source.get('path',''))).stem.upper())
-    device=next((name for name in ('ZVE1','OA5P','A3S') if name in tokens),'UNKNOWN')
+    device=next((name for name in ('ZVE1','A7CR','OA5P','A3S') if name in tokens),'UNKNOWN')
     token='NO' if 'NO' in tokens else next((name for name in ('SLOG3CINE','DLOGM') if name in tokens),None)
     spec={'device':device,'log_token':token,'applied':False,'normalized':token=='NO','status':'ordinary_no_lut' if token=='NO' else 'unspecified' if token is None else 'missing_lut','filter':None,'lut_sha256':None,'warning':None}
     if token in (None,'NO'): return spec
@@ -181,13 +181,22 @@ def select_hardware(ffmpeg, source, directory):
         except Exception as e: attempts.append({**candidate,'ok':False,'seconds':time.monotonic()-start,'error':str(e)})
     raise RuntimeError(json.dumps(attempts,ensure_ascii=False))
 
+def _balanced_select_sum(expressions):
+    # Avoid FFmpeg parser recursion on long left-associated sums.
+    terms=list(expressions)
+    if not terms: return '0'
+    while len(terms)>1:
+        terms=[f'({terms[i]}+{terms[i+1]})' if i+1<len(terms) else terms[i] for i in range(0,len(terms),2)]
+    return terms[0]
+
 def extract_block(ffmpeg, source, block, output_dir, candidate, audio_output=None,preview=None,diagnostics=None,select_before_download=False,coalesce_requests=False):
     output_dir=Path(output_dir); output_dir.mkdir(parents=True,exist_ok=True)
     offset=source['start_pts']; points=block['samples']; args,download=hardware_args(candidate)
     # Planned decimal rounding must not move an exact final-frame threshold past EOF.
-    expressions=['eq(n,0)' if t==block['start'] else f'gte(t,{t+offset-0.00001:.9f})*lt(prev_pts*TB,{t+offset-0.00001:.9f})' for t in points]
+    is_block_start=lambda t: abs(t-block['start'])<1e-9
+    expressions=['eq(n,0)' if is_block_start(t) else f'gte(t,{t+offset-0.00001:.9f})*lt(prev_pts*TB,{t+offset-0.00001:.9f})' for t in points]
     transform=(preview['filter']+',' if preview and preview.get('applied') else '')
-    selection="select='"+'+'.join(expressions)+"',"
+    selection="select='"+_balanced_select_sum(expressions)+"',"
     before="showinfo=checksum=0," if coalesce_requests else ''
     vf=before+(selection+download if select_before_download else download+selection)+"showinfo,setpts=PTS-STARTPTS,"+transform+"scale=w='min(960,iw)':h='min(960,ih)':force_original_aspect_ratio=decrease"
     cmd=[ffmpeg,'-hide_banner','-loglevel','verbose' if diagnostics else 'info',*args,'-ss',block['start'],'-t',block['end']-block['start'],'-copyts','-i',source['path'],'-map','0:v:0','-an','-vf',vf,'-fps_mode','vfr','-q:v','3','-y',output_dir/'%04d.jpg']
@@ -224,7 +233,7 @@ def extract_block(ffmpeg, source, block, output_dir, candidate, audio_output=Non
         matched=[[] for _ in pts]
         for planned in points:
             actual=next((t for t in decoded if t>=planned+offset-0.00001),None)
-            if planned==block['start'] and decoded:actual=decoded[0]
+            if is_block_start(planned) and decoded:actual=decoded[0]
             index=next((i for i,t in enumerate(pts) if actual is not None and abs(t-actual)<1e-9),None)
             if index is None:raise SamplingPlanError('No decoded PTS for planned review time '+str(planned))
             matched[index].append(planned)
