@@ -61,6 +61,24 @@ def finish(state, caps, action):
 
 
 class VisualWork(unittest.TestCase):
+    def test_capacity_advisories_use_evidence_and_deduplicate(self):
+        with tempfile.TemporaryDirectory() as td:
+            state,caps=setup(Path(td), [('s','a',i*20,11) for i in range(4)])
+            snapshot=store.read(caps)
+            snapshot['host_capacity']={'evidence':'Synthetic host report', 'effective_context_tokens':120000,
+                'required_context_tokens':180000, 'hard_total_workers':2, 'desired_total_workers':4}
+            store.dump(caps,snapshot)
+            first=next_work(state,caps)
+            self.assertEqual(len(first['advisories']),2)
+            self.assertNotIn('advisories',next_work(state,caps))
+            snapshot.pop('host_capacity');store.dump(caps,snapshot)
+            self.assertNotIn('advisories',next_work(state,caps,free=0))
+    def test_capacity_advisory_rejects_unknown_and_small_queue(self):
+        self.assertEqual(vision_work.capacity_advisories({},[1]*10,1),[])
+        snapshot={'source':{'kind':'current_session_native_tool','session_id':'synthetic'},
+                  'host_capacity':{'evidence':'synthetic','hard_total_workers':2,'desired_total_workers':4}}
+        self.assertEqual(vision_work.capacity_advisories(snapshot,[1],1),[])
+
     def test_group_agent_route_and_followup_keep_declared_role_over_session_preference(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td); state,_=setup(root, [('s','a',i*20,11) for i in range(2)])

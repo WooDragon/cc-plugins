@@ -206,6 +206,21 @@ def _reconcile(m, ledger, claims):
             worker['retire_reason'] = 'group_failure_or_warning' if not success or group.get('outcome') != 'complete' else 'two_groups_completed'
 
 
+def capacity_advisories(snapshot, waiting, reserve):
+    """Only current-session host-reported facts; never infer capacity from free slots."""
+    if not isinstance(snapshot,dict) or not waiting: return []
+    source=snapshot.get('source',{}); facts=snapshot.get('host_capacity',{})
+    if source.get('kind')!='current_session_native_tool' or not source.get('session_id') or not isinstance(facts,dict) or not facts.get('evidence'): return []
+    warnings=[]
+    effective=facts.get('effective_context_tokens'); needed=facts.get('required_context_tokens')
+    if type(effective) is int and type(needed) is int and 0<effective<needed:
+        warnings.append(('context',f'Effective context {effective} tokens is below the estimated need {needed}; work may require additional continuation. Use a larger supported window or continue with a compact handoff.'))
+    total=facts.get('hard_total_workers'); target=facts.get('desired_total_workers')
+    if type(total) is int and type(target) is int and 0<total<target and total>reserve and len(waiting)>=target:
+        warnings.append(('concurrency',f'Host hard limit {total} workers is below desired {target}, including {reserve} reserved; pending work may take longer. Increase the supported host limit if available, or continue with the current limit.'))
+    return warnings
+
+
 def run(args):
     """One entry point: next action, bind a spawn receipt, or report a native turn."""
     state = Path(args.state).resolve(); root = state / 'vision-dispatch'
@@ -296,6 +311,17 @@ def run(args):
                       'command': 'import-results', 'note': 'Use existing coordinator validator; wait if media holds the run lock.'}
         else:
             action = _next(root, m, ledger, claims, args)
+        snapshot=read(args.native_capabilities) if args.native_capabilities else None
+        # Each group targets ten images and retains whole packages.
+        demand=min(len(waiting),sum(len(p.get('core_frame_ids',[])) for p in waiting)//TARGET_IMAGES)
+        notices=capacity_advisories(snapshot,[None]*demand,args.reserve_sol)
+        seen=ledger.setdefault('capacity_advisories_seen',[])
+        session=snapshot.get('source',{}).get('session_id') if isinstance(snapshot,dict) else None
+        fresh=[]
+        for kind,message in notices:
+            key=digest([session,kind,message])
+            if key not in seen: seen.append(key);fresh.append(message)
+        if fresh: result['advisories']=fresh
         commit(root, claims, ledger)
         return {**result, **action}
 

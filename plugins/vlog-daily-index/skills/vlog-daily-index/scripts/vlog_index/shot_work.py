@@ -164,7 +164,7 @@ def _ingest(data):
                 if bundle.get('outcome')=='failed' and job.get('bundle_id')==bundle['id'] and job['status'] not in ('success','invalid'):job['status']='queued';job.pop('bundle_id',None)
     return errors
 
-def next_action(output,capabilities=None,available=0,reserve=1,bundle_id=None,native_agent_id=None,outcome=None,reason=None):
+def _next_action(output,capabilities=None,available=0,reserve=1,bundle_id=None,native_agent_id=None,outcome=None,reason=None):
     root=local_root(output);root.mkdir(parents=True,exist_ok=True)
     with RunLock(root):
         data=_ledger(root)
@@ -215,6 +215,24 @@ def next_action(output,capabilities=None,available=0,reserve=1,bundle_id=None,na
         if active:return {'next_action':'wait','active_bundles':[_action(b) for b in active],'rule':'Only actual matching native FINAL closes a turn; no timeout requeue'}
         if queued:return {'next_action':'wait_slots','queued_segments':len(queued)}
         return {'next_action':'complete','segments':len(data['jobs']),'cache_successes':sum(j['status']=='success' for j in data['jobs'].values())}
+
+def next_action(output,capabilities=None,available=0,reserve=1,bundle_id=None,native_agent_id=None,outcome=None,reason=None):
+    result=_next_action(output,capabilities,available,reserve,bundle_id,native_agent_id,outcome,reason)
+    if bundle_id is not None or not isinstance(capabilities,dict): return result
+    from .vision_work import capacity_advisories
+    root=local_root(output)
+    with RunLock(root):
+        data=_ledger(root)
+        pending=[j for j in data['jobs'].values() if j['status'] in ('queued','running')]
+        # Two segments can share a bundle: use a conservative worker demand.
+        demand=[None]*((len(pending)+1)//2)
+        seen=data.setdefault('capacity_advisories_seen',[]);fresh=[]
+        session=capabilities.get('source',{}).get('session_id')
+        for kind,message in capacity_advisories(capabilities,demand,reserve):
+            key=digest([session,kind,message])
+            if key not in seen:seen.append(key);fresh.append(message)
+        if fresh:result['advisories']=fresh;_save(root,data)
+    return result
 
 def require_finished(root):
     root=Path(root)

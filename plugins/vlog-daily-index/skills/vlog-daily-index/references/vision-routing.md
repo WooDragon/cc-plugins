@@ -107,3 +107,9 @@ vision-queue --state RUN_STATE --available-workers ACTUAL_FREE --reserve-sol 1 -
 队列返回值与每个 `assigned[].dispatch_contract` 记录同一选择，claim 保存请求模型/档位、原生工具参数、选择原因及快照。ROOT 读 `route` 与 `native_spawn_parameters` 按原生工具实际调用；不默默继承主控、不由 Python spawn。
 
 旧 claim（含缺路由字段、历史 Luna low/high）可读取且不补造证明。复用成功视觉/ASR；升级不改旧包、不全量重跑。已确认 worker 结束或原生派发失败后才显式 release，不能因等待时间自动重派。Claude Code 侧 agent 路由本次仅做合成适配；仍需在真实会话验证 `subagent_type` 解析与图像读取，不能宣称完整跨宿主流水线已实测。
+
+## 可选宿主容量提示
+
+主控首轮和续作时检查当前 session 的原生工具/宿主实际报告；若可核实，可在已有能力快照附 `host_capacity`：`evidence` 为证据说明，`effective_context_tokens` 为当前实际有效窗口，`required_context_tokens` 为本次任务估算预算；`hard_total_workers` 为主控和预留均计入的宿主硬总容量，`desired_total_workers` 为相同口径下希望使用的总容量。数字必须是正整数；取不到可靠数据就省略，不向用户索取配置。压缩阈值不是上下文窗口，不能用 300k 阈值代替窗口。
+
+`vision-work` 与 `shot-work` 对有效窗口低于所需预算、或硬容量低于目标且有足够待处理工作的情况在 JSON 的 `advisories` 中提示实际值、影响和改善方法；相同 session 的相同限制只提示一次，不阻止工作。空闲槽位只代表瞬时状态，不作为硬限制。上下文不足时用精简交接继续，不能遗漏原任务；并发按实际可用容量执行，不绕过现有上限、预留和门禁。
