@@ -61,6 +61,18 @@ def finish(state, caps, action):
 
 
 class VisualWork(unittest.TestCase):
+    def test_drain_requires_accepted_shot_package_import(self):
+        from types import SimpleNamespace
+        from vlog_index import shot_work, shot_supplement
+        for status in ('waiting_ai','invalid'):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as td:
+                state,caps=setup(Path(td), [('s','a',0,2)])
+                m=store.read(state/'manifest.json');p=m['packages'][0];p['status']=status;m['shot_records']={p['id']:{'accepted_path':'synthetic'}};store.dump(state/'manifest.json',m)
+                args=SimpleNamespace(state=state,source_id=None,bundle_id=None,native_capabilities=None,available_workers=0,reserve_sol=1,native_agent_id=None,outcome=None,reason=None,drain=True)
+                with patch.object(shot_work,'next_action',return_value={'next_action':'drain_complete'}), patch.object(shot_supplement,'import_successes',return_value=False):
+                    action=cli.shot_work_action(args)
+                self.assertEqual(action['next_action'],'root_correction');self.assertEqual(action['packages'][0]['package_id'],p['id'])
+
     def test_drain_waits_for_legacy_owner_before_invalid_correction(self):
         with tempfile.TemporaryDirectory() as td:
             state,caps=setup(Path(td), [('s','a',0,2)])

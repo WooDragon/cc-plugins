@@ -738,8 +738,16 @@ def shot_work_action(args):
     m=load(args)
     if shot_supplement.import_successes(m): save(m)
     imported=import_results(SimpleNamespace(state=args.state,source_id=None,refresh=False),m,auto=True)
-    if imported.get('deferred') and result.get('next_action') in ('complete','drain_complete'):
-        return {'next_action':'next','reason':'vision_dispatch_lock_busy', 'note':'Retry result import after the dispatch lock is available.'}
+    if result.get('next_action') in ('complete','drain_complete'):
+        if imported.get('deferred'):
+            return {'next_action':'next','reason':'vision_dispatch_lock_busy', 'note':'Retry result import after the dispatch lock is available.'}
+        packages={p['id']:p for p in m['packages']}
+        pending=[{'package_id':pid,'status':packages.get(pid,{}).get('status','missing_package'),
+                  'reason':'result_missing' if pid in packages and not Path(packages[pid]['result_path']).exists() else 'result_not_imported'}
+                 for pid in m.get('shot_records',{}) if packages.get(pid,{}).get('status')!='success']
+        if pending:
+            return {'next_action':'root_correction','packages':pending,
+                    'note':'Preserve accepted evidence and inspect the original result; use existing targeted recovery or explicit refresh after correction.'}
     return result
 
 
