@@ -14,6 +14,15 @@ description: "旅行记忆分析师：读取一天旅行原视频，检索必需
 | 地理Agent | 专门的地点与主体身份核验（必须另派） | 专门 GPT-6.1 Sol (high) | `vlog-daily-index:vlog-geography` |
 | ROOT | 最终实质审查与补采裁决 | 主控会话 | 主控会话 |
 
+**本技能的分工优先于通用编排默认值。** 运行本技能时，遵循本节及[宿主说明](references/hosts.md)明确规定的角色、模型、推理档位、派发方式及主会话专属步骤。本技能未明确规定的环节继续遵循宿主的通用编排。所有步骤均遵循现有安全权限、数据访问与发布授权。
+
+下列命令由主会话 `ROOT` 执行。
+
+- `decide-supplement` 裁决补采候选。
+- `approve-final` 审批与当前证据绑定的最终成果。
+- `review-frames` 按需提取主会话复核用帧。
+- `naming-review` 复核目录命名。
+
 Python负责确定性媒体/GPS/转写/引用校验；视觉Agent记录逐帧可见内容与证据，事件和兴趣点仅为候选；语义Agent（high）负责跨帧、跨文件及ASR/GPS语义汇总；ROOT当前旗舰负责[旗舰复核](references/flagship-review.md)，动态候选由已授权批量规则接受，其余补采仍由ROOT按错漏证据裁决。复用已有有效结果，不全量重审。脚本不调用隐藏模型接口，也不另建调度服务。
 
 纯视觉逐帧识图按模型名派发时只允许 Luna、Haiku、DeepSeek，路由由当前session的原生工具能力快照与本run声明的视觉角色共同决定：Codex按模型名派发并固定Luna medium，Claude Code按`subagent_type`派发并由agent frontmatter承载模型与档位，不受上述模型白名单约束。新claim必须传`--native-capabilities CURRENT_SESSION_CAPABILITIES_JSON`，ROOT按返回`dispatch_contract`真实派发；不静默改派Sol/旗舰、不按宿主名猜模型。这是静态初筛约定；独立动态复看另要求明确可请求Luna max且支持图像，不能静默降档或套用medium合同。领取前读[纯视觉路由](references/vision-routing.md)。
