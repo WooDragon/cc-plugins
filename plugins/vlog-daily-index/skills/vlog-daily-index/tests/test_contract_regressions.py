@@ -69,12 +69,13 @@ class ContractRegressions(unittest.TestCase):
                 self.addCleanup(server.shutdown)
                 with patch.object(asr, 'host_data_root', return_value=root), patch.object(store, 'host_data_root', return_value=root):
                     client = asr.ASRClient(f'http://127.0.0.1:{server.server_port}', protocol=protocol)
+                    stream_request = content_type != 'application/json'
                     if valid:
-                        result = client.transcribe(wav, root/'raw.json', stream=False)
+                        result = client.transcribe(wav, root/'raw.json', stream=stream_request)
                         self.assertEqual(result['text'], 'complete')
                         self.assertEqual(json.loads(client.gate.read_text())['status'], 'idle')
                     else:
                         with self.assertRaises(asr.UnknownServerState):
-                            client.transcribe(wav, root/'raw.json', stream=False)
+                            client.transcribe(wav, root/'raw.json', stream=stream_request)
                         self.assertEqual(json.loads(client.gate.read_text())['status'], 'unknown')
                         self.assertFalse(json.loads((root/'raw.json').read_text())['complete'])
