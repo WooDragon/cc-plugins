@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import Mock
 
 import dit_tools as d
+from dit_transfer import approved_names
 from photo_selection import readonly_sqlite_uri
 
 
@@ -87,26 +88,42 @@ class PhotoSelectionTests(unittest.TestCase):
         })
         self.assertEqual(d.verify_snapshot(self.snapshot)['unchanged_files'], len(d.snapshot(self.root)['files']))
 
-    def test_no_picks_archives_rejects_and_unmarked_without_video_thumbnails(self):
+    def test_no_picks_archives_only_non_rejected_photos_without_video_thumbnails(self):
         self.photo('DCIM/100MSDCF/a', '<r:Description dm:pick="-1"/>')
         self.photo('DCIM/200MSDCF/b', '<r:Description><dm:pick>0</dm:pick></r:Description>')
         self.photo('loose/c', extensions=('NEF',))
         self.write('private/m4root/thmbnl/thumb.jpg')
         self.database('DCIM/100MSDCF', [('a', -1)])
         plan = self.plan()
-        self.assertEqual((plan['rule'], plan['status']), ('all', 'ready'))
+        self.assertEqual((plan['rule'], plan['status']), ('non_rejected', 'ready'))
         self.assertEqual((plan['counts']['rejected'], plan['counts']['unmarked']), (1, 2))
         self.assertEqual(plan['archive_files'], [
-            'DCIM/100MSDCF/a.ARW', 'DCIM/100MSDCF/a.JPG', 'DCIM/100MSDCF/a.xmp',
             'DCIM/200MSDCF/b.ARW', 'DCIM/200MSDCF/b.JPG', 'DCIM/200MSDCF/b.xmp', 'loose/c.NEF',
         ])
+
+    def test_all_rejected_is_ready_with_no_archive_candidates(self):
+        self.photo('DCIM/a', '<r:Description dm:pick="-1" n:Flag="-1"/>')
+        self.photo('Photos/b', '<r:Description dm:good="false"/>')
+        d.save_json(self.snapshot, d.snapshot(self.root))
+        result = self.command()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = d.read_json(self.out)
+        self.assertEqual((plan['rule'], plan['status'], plan['archive_files']), ('non_rejected', 'ready', []))
+        self.assertEqual({group['action'] for group in plan['groups']}, {'skip'})
+        with self.assertRaisesRegex(ValueError, 'nonempty array'):
+            approved_names(plan, self.root.resolve())
+        old = {**plan, 'version': 1, 'archive_files': plan['groups'][0]['files']}
+        with self.assertRaisesRegex(ValueError, 'ready photo selection'):
+            approved_names(old, self.root.resolve())
+        with self.assertRaisesRegex(ValueError, 'rejected photo'):
+            approved_names({**old, 'version': plan['version']}, self.root.resolve())
 
     def test_no_selection_ignores_stars_opaque_tags_and_empty_database(self):
         self.database('', [])
         self.photo('DCIM/a', '<r:Description xmp:Rating="-1" other:good="true" other:Tagged="True"/>')
         self.photo('DCIM/b')
         plan = self.plan()
-        self.assertEqual((plan['rule'], plan['status']), ('all', 'ready'))
+        self.assertEqual((plan['rule'], plan['status']), ('non_rejected', 'ready'))
         self.assertEqual(plan['counts']['unmarked'], 2)
         self.assertEqual(plan['counts']['archive_files'], 5)
 
@@ -146,7 +163,7 @@ class PhotoSelectionTests(unittest.TestCase):
         self.photo('a', '<r:Description dm:pick="0"/>', extensions=())
         os.utime(sidecar, ns=(info.st_atime_ns, info.st_mtime_ns))
         after = d.save_photo_selection(self.snapshot, self.out.with_name('fresh.json'), (), False)
-        self.assertEqual((before['rule'], after['rule']), ('picked', 'all'))
+        self.assertEqual((before['rule'], after['rule']), ('picked', 'non_rejected'))
         self.assertNotEqual(before['groups'], after['groups'])
         self.assertNotEqual(before['archive_files'], after['archive_files'])
 
@@ -167,8 +184,21 @@ class PhotoSelectionTests(unittest.TestCase):
         self.photo('b')
         self.database('', [('a', 0), ('b', 0)])
         plan = self.plan()
-        self.assertEqual((plan['rule'], plan['status']), ('all', 'ready'))
+        self.assertEqual((plan['rule'], plan['status']), ('non_rejected', 'ready'))
         self.assertEqual(plan['counts']['archive_files'], 5)
+
+    def test_removed_database_history_is_ignored_but_live_orphan_xmp_is_not(self):
+        self.photo('DCIM/new')
+        self.database('DCIM', [('removed', -1), ('old-pick', 1)])
+        plan = self.plan()
+        self.assertEqual((plan['rule'], plan['status']), ('non_rejected', 'ready'))
+        self.assertEqual(plan['archive_files'], ['DCIM/new.ARW', 'DCIM/new.JPG'])
+        self.write('DCIM/old-pick.xmp', XMP_START + '<r:Description dm:pick="1"/></r:RDF>')
+        self.snapshot.unlink()
+        self.out.unlink()
+        plan = self.plan()
+        self.assertEqual(plan['status'], 'blocked')
+        self.assertIn('picked XMP has no matching photo group', {item['reason'] for item in plan['issues']})
 
     def test_orphan_pick_blocks_without_counting_video_and_unflagged_sidecars(self):
         self.photo('DCIM/rejected', '<r:Description dm:pick="-1"/>')

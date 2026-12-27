@@ -97,7 +97,7 @@ def check_index(root, path, items, videos, separator, read_csv):
         if row['路径']:
             require(row['路径'] not in primary, 'Duplicate indexed archive path')
             primary[row['路径']] = row
-    indexed, companions = set(), set()
+    indexed, companions, video_companions = set(), set(), {}
     for item in items:
         name = Path(item['archive_path']).relative_to(root).as_posix()
         row = primary.get(name)
@@ -105,12 +105,34 @@ def check_index(root, path, items, videos, separator, read_csv):
             require(row['大小'] == str(item['size']) and row['SHA256'].upper() == item['sha256'],
                     f'Archive index proof differs: {name}')
             indexed.add(name)
-            companions.update(row['配套'].split(separator) if separator else [row['配套']])
+            links = row['配套'].split(separator) if separator else [row['配套']]
+            companions.update(links)
+            if Path(item['archive_path']) in videos:
+                for link in filter(None, links):
+                    video_companions.setdefault(link, set()).add(name)
     for item in items:
         dest = Path(item['archive_path'])
         name = dest.relative_to(root).as_posix()
         require(name in indexed or (dest not in videos and name in companions),
                 f'Archive file not present in configured index or exact verified companion link: {name}')
+    return video_companions
+
+
+def archive_root(data):
+    require(data.get('kind') == 'dit-archive-receipt' and data.get('version') == ARCHIVE_RECEIPT_VERSION,
+            'Archive receipt predates the staging boundary; regenerate its evidence')
+    root = Path(data['root'])
+    require(root.is_absolute() and root.resolve(strict=True) == root and
+            directory_identity(root) == data['root_identity'], 'Archive root or volume changed')
+    return root
+
+
+def check_archived_file(root, dest, item, verify_content):
+    scoped_path(root, dest.relative_to(root).as_posix())
+    identity = item['archive_identity']
+    require(regular_identity(dest) == identity, f'Archived file changed: {dest}')
+    if verify_content and (os.name == 'nt' or not item.get('usable_change_time')):
+        require(read_stable_sha256(dest, identity) == item['sha256'], f'Archived file digest changed: {dest}')
 
 
 def archive_proof(stage, plan, files, archives, read_csv, verify_content=False):
@@ -119,12 +141,8 @@ def archive_proof(stage, plan, files, archives, read_csv, verify_content=False):
     for spec in archives:
         require('index' in spec, 'Specify the published index path, or null for a library without an index')
         data = read_json(spec['receipt'])
-        require(data.get('kind') == 'dit-archive-receipt' and data.get('version') == ARCHIVE_RECEIPT_VERSION,
-                'Archive receipt predates the staging boundary; regenerate its evidence')
+        root = archive_root(data)
         staging_roots = recorded_stages(data)
-        root = Path(data['root'])
-        require(root.is_absolute() and root.resolve(strict=True) == root and
-                directory_identity(root) == data['root_identity'], 'Archive root or volume changed')
         accepted, videos = [], set()
         for item in data['files']:
             path = item['path'] if item['path'] in files else item['source']
@@ -140,13 +158,9 @@ def archive_proof(stage, plan, files, archives, read_csv, verify_content=False):
             require(dest.is_relative_to(root) and not dest.is_relative_to(stage) and
                     not dest.is_relative_to(Path(plan['source_root'])) and dest not in final_destinations,
                     f'Final archive is outside its library, overlaps a source or is duplicated: {dest}')
-            scoped_path(root, dest.relative_to(root).as_posix())
             if check_video_extension(dest, expected['source'], expected['path'], item['source'], item['path']):
                 videos.add(dest)
-            identity = item['archive_identity']
-            require(regular_identity(dest) == identity, f'Archived file changed: {dest}')
-            if verify_content and (os.name == 'nt' or not item.get('usable_change_time')):
-                require(read_stable_sha256(dest, identity) == item['sha256'], f'Archived file digest changed: {dest}')
+            check_archived_file(root, dest, item, verify_content)
             covered.add(path)
             final_destinations.add(dest)
             accepted.append(item)

@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from dit_fs import (checked_lstat, directory_identity, read_json, read_stable_sha256, record_digest,
                     regular_identity, relative_parts, require)
-from photo_selection import VIDEO_SUFFIXES
+from photo_selection import SELECTION_VERSION, VIDEO_SUFFIXES
 
 
 MARKER = '.dit-stage.json'
@@ -59,7 +59,10 @@ def paths_in(root, names, missing_ok=False):
 def approved_names(raw, source):
     if isinstance(raw, dict):
         require(raw.get('kind') == 'photo-selection' and raw.get('status') == 'ready' and
+                raw.get('version') == SELECTION_VERSION and
                 Path(raw['root']).resolve() == source, 'Use a ready photo selection for this source root')
+        rejected = {name for group in raw['groups'] if group['flag'] == 'rejected' for name in group['files']}
+        require(not rejected.intersection(raw['archive_files']), 'A rejected photo cannot enter the archive whitelist')
         raw = raw['archive_files']
     require(isinstance(raw, list) and raw, 'Supply a nonempty array of authorized relative file paths')
     names, aliases = set(), {}

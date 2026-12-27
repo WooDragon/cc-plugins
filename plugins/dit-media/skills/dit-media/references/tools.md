@@ -2,7 +2,7 @@
 
 入口：[scripts/dit_tools.py](../scripts/dit_tools.py)。Python 3.10+，仅用标准库；用本机实际 Python 路径运行，不写死盘符、设备、日期或运行时位置。`--help` 查看参数。
 
-成熟工具负责复制、媒体哈希与元数据读取：FastCopy/rsync、标准哈希工具、ffprobe、ExifTool（大文件加 `-api LargeFileSupport=1`）。本工具负责稳定的盘点、校验记录核对、同卷归位和索引发布；不转码、不猜测拍摄参数、不跨卷搬运、不清卡。新增能力应扩展本工具并补测试，不再为同一流程手写临时执行脚本。
+成熟工具负责复制、媒体哈希与元数据读取：FastCopy/rsync、标准哈希工具、ffprobe、ExifTool（大文件加 `-api LargeFileSupport=1`）。本工具负责盘点、校验记录核对、同卷归位、索引发布和明确授权后的清卡；不转码、不猜测拍摄参数、不跨卷搬运。新增能力应扩展本工具并补测试，不再为同一流程手写临时执行脚本。
 
 所有 JSON 使用 UTF-8；输出文件必须不存在。清单、计划和回执放在同一个任务临时目录，不能放进被盘点的源目录。以下 `python` 指已确认的解释器，路径参数按实际环境填写并加引号。
 
@@ -26,8 +26,8 @@ python dit_tools.py photo-selection --snapshot <source.json> --out <selection.js
 同目录、同主文件名的照片及 XMP 属于一个组。如 `DCIM/100MSDCF/DSC00001.ARW`、`DSC00001.JPG`、`DSC00001.xmp`。支持 PhotoPicker `xmpDM:good` 的 `true`、`false` 和空值，以及 Lightroom Classic `xmpDM:pick` 和 Nitro `Flag` 的 `1`、`-1`、`0`。按命名空间读取属性或元素。星级、颜色、Photo Mechanic `Tagged`、隐藏文件和 Sony `PRIVATE/M4ROOT` 视频目录中的相机附属文件不参与照片选片。
 
 - `rule: picked` 表示卡上有勾选。勾选组进入归档，打叉组跳过。无旗标及无侧车的组为未标记，请将报告中 `action: confirm` 的组列给用户。
-- `rule: all` 表示确认全卡无勾。勾、叉和未标记的实际统计仍保留，全部照片组进入归档候选。
-- `rule: review` 表示有证据待复核。举例包括 XMP 损坏、旗标冲突、无对应照片的勾、同名分组歧义，以及 PhotoPicker 数据库里的勾或叉缺少对应 XMP 旗标。数据库只读，用于核对完整性和一致性。空库忽略，只有未标记记录且 XMP 无旗标的情形按未标记处理。CLI 写出 `issues` 并退出 1，`archive_files` 为空。保留报告，复核后用全卡快照重新规划。
+- `rule: non_rejected` 表示确认全卡无勾。未标记及无旗标照片默认归档，打叉仍跳过。整卡全叉时 `status` 为 `ready`、`archive_files` 为 `[]`；跳过照片传输，视频仍按各自清单处理。
+- `rule: review` 表示有证据待复核，例如 XMP 损坏、旗标冲突、孤立勾选 XMP、同名分组歧义，以及仍有照片或 XMP 的 PhotoPicker 数据库记录缺少匹配证据。数据库以只读方式核对，空库和照片、XMP 均已不存在的历史记录忽略。CLI 写出 `issues` 并退出 1，`archive_files` 为空。保留报告，复核后用全卡快照重新规划。
 
 确认后在同一快照上另写报告。`--include-unmarked` 可逐组重复，参数取报告中的 `group` 相对路径。用户确认跳过剩余组时，加 `--skip-remaining-unmarked`。
 
@@ -35,7 +35,7 @@ python dit_tools.py photo-selection --snapshot <source.json> --out <selection.js
 python dit_tools.py photo-selection --snapshot <source.json> --out <confirmed.json> --include-unmarked 'DCIM/100MSDCF/DSC00002' --skip-remaining-unmarked
 ```
 
-报告含 `root`、`status`、`counts`、`groups` 和 `archive_files`。根据 `root` 解析 `archive_files` 的相对路径，逐文件形成照片的源→目标映射和复制清单。在确认待定组后固定完整映射，或根据用户明确的部分归档范围采用已确认文件。视频分支按原有流程形成映射。
+报告含 `root`、`status`、`counts`、`groups` 和 `archive_files`。根据 `root` 解析 `archive_files` 的相对路径，逐文件形成照片的源→目标映射和复制清单。升级后重新生成选片报告，旧版候选可能包含打叉组。在确认待定组后固定完整映射，或根据用户明确的部分归档范围采用已确认文件。视频分支按原有流程形成映射。
 
 开始复制前，按同样的确认参数另写一份最新选片报告，核对 `rule`、`status`、`groups` 和 `archive_files` 与建映射时一致。有变化时重新确认受影响组。复制前后用同一快照运行 `check-source`，检查文件集合、大小和时间。复制回执只对应本次实际归档文件，整卡完整性与清卡另行判断。
 
@@ -76,6 +76,27 @@ python dit_tools.py cleanup-apply --plan <cleanup.json> --confirm
 ```
 
 第一条只生成预演。核对预演后，确认上面[临时副本清理](transfer.md#清理本次临时副本)的下游条件已经满足，才用 `--confirm` 删除。工具只处理由 `transfer-plan` 创建并仍可验证所有权的临时目录，再核对当前正式归档及所配置索引。匹配本批媒体或目录并通过签名检查的 AppleDouble、符合本批路径结构的 Synology `@eaDir` 预览与元数据列入预演，其他未知文件与链接、挂载或身份变化会阻断。预演到执行之间出现变化时重新复核，不能绕过保护直接删除。工具在移除所有权标记前，把收尾记录保存在清理计划旁。最后移除空目录若中断，修复权限等原因后以同一计划续跑。任务记录保留到收尾回查完成。
+
+### 另行授权清卡
+
+归档完成不会触发清卡。先关闭 PhotoPicker 等可能写卡的程序，确认实际相机卡与授权范围。以下检查不写文件。macOS 可识别原生 SD 和经验证的 USB 读卡器（Lexar RW310 的设备 VID/PID 与物理整盘 IOKit 归属须吻合），USB 还须是具有卷 UUID 和同卷 `DCIM` 的可卸载 FAT/exFAT 分区。Linux 仅接受能取得 SD CID 的原生 MMC/SD 挂载。其他设备及 Windows 保留原片。普通可移动盘、镜像、网络共享和挂载目录下的任意子目录都不符合条件。
+
+```text
+python dit_tools.py card-clear-check --card-root "<实际卡的完整挂载根>"
+python dit_tools.py snapshot --root "<实际卡的完整挂载根>" --out "<source.json>"
+python dit_tools.py card-clear-plan --card-root "<实际卡的完整挂载根>" --snapshot "<source.json>" --rejected-only --out "<clear.json>"
+```
+
+`--rejected-only` 列出当前旗标明确的同目录同名打叉组，可以全为空，且不读取 NAS 证明。预演会列明实际卷、原片路径、组、依据及可能被系统一并移除的同名 AppleDouble。工具从不主动删除隐藏伴随项，同名隐藏项若不是验证通过的 AppleDouble 则停止。
+
+若用户限定了照片范围，或同批还要清理已备份视频和照片，将获准路径写成 UTF-8 JSON 数组并改用 `--paths '<approved.json>'`。例如 `["DCIM/100MEDIA/A.ARW", "DCIM/100MEDIA/A.JPG", "DCIM/100MEDIA/A.xmp", "PRIVATE/CLIP/B.MP4", "PRIVATE/CLIP/BM01.XML"]`。同名照片组必须完整；仅批准其中几组时从 `clear.json` 的 `entries` 取这些组的全部键。纳入非叉素材时加 `--archives '<archives.json>'`。该文件使用上节的正式归位回执和索引格式。经中转先后两段时，对应条目另填 `"source_receipt":"<首段 verify-transfer 回执绝对路径>"`。第一段的路径、身份及 SHA-256 必须与最终归位证据连贯，中转媒体可以已清理。视频及随附文件从正式索引核对精确关系。库另有备份数量或其他门槛时，在用户授权执行前另行核实。
+
+```text
+python dit_tools.py card-clear-apply --plan "<clear.json>" --confirm "<预演输出的 plan_sha256>" --report "<clear.jsonl>"
+python dit_tools.py card-clear-check --plan "<clear.json>"
+```
+
+取得针对该卷和这份清单的明确删除授权后才运行执行命令。执行前重查卷、旗标、全部路径和源内容。每组叉片在各文件删除前再次检查当前 XMP 和同目录 PhotoPicker 证据，先核整组并最后删 XMP。SQLite 的回滚日志状态与头部变更标记用于快速识别同批执行中的写入。正常素材须有同一原件的现存正式归档，来源 SHA-256 与正式证据一致。无法信任正式文件的变化时间时读回其内容。只移除获准文件，保留目录、数据库及未知项。中止时保留任务记录，用 `card-clear-check --plan` 核对缺失、保留和异常路径。失败后先重做剩余范围的预演和授权。
 
 ### 原有复制工具日志方式
 
