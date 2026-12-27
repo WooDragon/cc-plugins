@@ -63,8 +63,19 @@ def mac_sd(root):
         require(directory_identity(root / 'DCIM')['device'] == directory_identity(root)['device'],
                 'USB SD card clear requires a camera DCIM directory on the same card volume')
     else:
-        require(protocol == 'Secure Digital' and info.get('VirtualOrPhysical') == 'Physical',
+        require(protocol == 'Secure Digital' and
+                ('VirtualOrPhysical' not in info or info['VirtualOrPhysical'] == 'Physical'),
                 'A mounted physical SD card or a supported USB card reader is required')
+        if 'VirtualOrPhysical' not in info:
+            # Native SD partitions can report physical status only on their whole disk.
+            disk = info.get('ParentWholeDisk', '')
+            require(info.get('WholeDisk') is False and re.fullmatch(r'disk\d+', disk) and
+                    re.fullmatch(rf'/dev/{disk}s\d+', node), 'Cannot identify the whole disk of this SD partition')
+            parent = info_for(disk)
+            require(parent.get('DeviceIdentifier') == disk and parent.get('WholeDisk') is True and
+                    parent.get('VirtualOrPhysical') == 'Physical' and parent.get('RemovableMedia') is True and
+                    parent.get('BusProtocol', parent.get('Protocol')) == 'Secure Digital',
+                    'Cannot verify the removable physical parent of this SD partition')
         reader = 'native SD'
     return {'device_node': node, 'volume_uuid': info['VolumeUUID'], 'reader': reader}
 

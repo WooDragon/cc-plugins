@@ -311,6 +311,32 @@ class CardClearTests(unittest.TestCase):
 
 
 class VolumeTests(unittest.TestCase):
+    def test_macos_native_sd_partition_requires_matching_physical_parent_when_unspecified(self):
+        root = Path('/Volumes/Synthetic Card')
+        partition = {'MountPoint': str(root), 'BusProtocol': 'Secure Digital', 'WholeDisk': False,
+                     'RemovableMedia': True, 'VolumeUUID': 'fixture-volume',
+                     'DeviceNode': '/dev/disk42s1', 'ParentWholeDisk': 'disk42'}
+        parent = {'DeviceIdentifier': 'disk42', 'BusProtocol': 'Secure Digital', 'WholeDisk': True,
+                  'VirtualOrPhysical': 'Physical', 'RemovableMedia': True}
+        with patch('dit_card_volume.mac_plist', side_effect=[partition, parent]) as diskutil:
+            self.assertEqual(mac_sd(root), {'device_node': '/dev/disk42s1', 'volume_uuid': 'fixture-volume',
+                                           'reader': 'native SD'})
+            diskutil.assert_called_with(['/usr/sbin/diskutil', 'info', '-plist', 'disk42'])
+
+        for change in ({'VirtualOrPhysical': 'Virtual'}, {'ParentWholeDisk': 'disk9'},
+                       {'DeviceNode': '/dev/disk42'}, {'WholeDisk': True}):
+            with self.subTest(partition=change), patch('dit_card_volume.mac_plist',
+                                                        return_value={**partition, **change}) as diskutil:
+                with self.assertRaises(ValueError):
+                    mac_sd(root)
+                diskutil.assert_called_once()
+        for change in ({'VirtualOrPhysical': 'Virtual'}, {'DeviceIdentifier': 'disk9'}, {'WholeDisk': False},
+                       {'BusProtocol': 'USB'}, {'RemovableMedia': False}):
+            with self.subTest(parent=change), patch('dit_card_volume.mac_plist',
+                                                     side_effect=[partition, {**parent, **change}]):
+                with self.assertRaises(ValueError):
+                    mac_sd(root)
+
     def test_macos_rejects_generic_usb_disk_image_and_unverified_card(self):
         root = Path('/Volumes/Synthetic Card')
         record = {'MountPoint': str(root), 'BusProtocol': 'Secure Digital', 'VirtualOrPhysical': 'Physical',
