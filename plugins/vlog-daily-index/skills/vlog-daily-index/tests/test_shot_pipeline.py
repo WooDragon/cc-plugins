@@ -19,7 +19,8 @@ def write_bundle(root,b,only=None):
  data=work._ledger(root)
  for jid in b['jobs']:
   if only is not None and jid not in only:continue
-  task=read(data['jobs'][jid]['task_path']);dump(data['bundles'][b['bundle_id']]['results'][jid],result_for(task))
+  task=read(data['jobs'][jid]['task_path']);result=Path(data['bundles'][b['bundle_id']]['results'][jid])
+  result.write_text(json.dumps(result_for(task)),encoding='utf-8')
 def fake_extract(ffmpeg,source,block,directory,candidate,**kwargs):
  folder=Path(directory);folder.mkdir(parents=True,exist_ok=True);frames=[]
  for n,t in enumerate(block['samples']):
@@ -47,6 +48,11 @@ class ShotPipeline(unittest.TestCase):
   drained=run('--drain','--native-capabilities',capfile,'--available-workers',9)
   self.assertEqual((drained['next_action'],drained['queued_segments']),('drain_complete',3));self.assertEqual(len(work._ledger(out)['bundles']),0)
   b=run('--native-capabilities',capfile,'--available-workers',2);self.assertEqual(b['next_action'],'spawn')
+  task=Path(b['task_path']);self.assertEqual(len(read(task)['members']),2)
+  for member in read(task)['members']:
+   result=Path(member['result_path'])
+   self.assertEqual(result,task.parent/member['job_id']/'result.json')
+   self.assertTrue(result.parent.is_dir());self.assertFalse(result.exists())
   self.assertEqual(run('--drain')['next_action'],'recover_bind')
   run('--bundle-id',b['bundle_id'],'--native-agent-id','native-test');write_bundle(out,b)
   self.assertEqual(run('--drain')['next_action'],'wait')
@@ -54,6 +60,21 @@ class ShotPipeline(unittest.TestCase):
   drained=run('--drain','--native-capabilities',capfile,'--available-workers',9)
   self.assertEqual((drained['next_action'],drained['queued_segments']),('drain_complete',1));self.assertEqual(len(work._ledger(out)['bundles']),1)
   self.assertEqual(run('--native-capabilities',capfile,'--available-workers',2)['next_action'],'spawn')
+ def test_shot_bundle_cannot_create_result_directories_through_links(self):
+  out=self.packets(1);outside=self.root/'outside';outside.mkdir()
+  for linked in (self.root/'linked-root',out/'bundles'):
+   with self.subTest(linked=linked.name):
+    try:linked.symlink_to(outside,target_is_directory=True)
+    except (NotImplementedError,OSError):self.skipTest('Directory symlinks unavailable')
+    with self.assertRaisesRegex(ValueError,'link or junction|links or junctions'):
+     work.next_action(linked if linked.name=='linked-root' else out,caps(),2)
+  self.assertEqual(list(outside.iterdir()),[]);self.assertEqual(work._ledger(out)['bundles'],{})
+ def test_shot_bundle_refuses_path_components_in_job_id(self):
+  out=self.packets(1);data=work._ledger(out)
+  job=data['jobs'].pop(next(iter(data['jobs'])));job['id']='../unexpected';data['jobs'][job['id']]=job
+  work._save(out,data)
+  with self.assertRaisesRegex(ValueError,'generated job ID'):work.next_action(out,caps(),2)
+  self.assertFalse((out/'bundles').exists());self.assertEqual(work._ledger(out)['bundles'],{})
  def test_drain_waits_for_receipt_and_does_not_claim_queued(self):
   out=self.packets(3);b=work.next_action(out,caps(),2)
   self.assertEqual(work.next_action(out,caps(),9,drain=True)['next_action'],'recover_bind')

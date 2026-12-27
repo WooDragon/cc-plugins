@@ -1,6 +1,6 @@
 """Bounded shot bundles using one atomic ledger; ROOT bridges native tools."""
 from __future__ import annotations
-import argparse, copy, json, uuid
+import argparse, copy, json, re, uuid
 from pathlib import Path
 from . import shot_review as shot, vision
 from .store import RunLock, dump, read, digest, file_hash
@@ -10,7 +10,9 @@ MAX_IMAGES=34
 
 def local_root(output):
     from .store import local_nonsync
-    return local_nonsync(output)
+    path=Path(output)
+    if path.is_symlink() or path.is_junction():raise ValueError('Shot work directory cannot be a link or junction')
+    return local_nonsync(path)
 
 def _ledger(root):
     p=Path(root)/'work.json'
@@ -126,6 +128,22 @@ def _bundle_task(bundle,data):
     if any(t['input']['instructions']!=common['instructions'] or t['input']['result_schema']!=common['result_schema'] for t in tasks):raise ValueError('Bundle members require the same frozen prompt/schema')
     return {'schema':'shot_bundle_v1','bundle_id':bundle['id'],'native_contract_digest':digest(bundle['contract']),'instructions':common['instructions']+BUNDLE_INSTRUCTIONS,'result_schema':common['result_schema'],'members':[_brief(j,t,bundle['results'][j['id']]) for j,t in zip(jobs,tasks)]}
 
+def _prepare_result_paths(root, folder, job_ids):
+    if any(not isinstance(jid,str) or not re.fullmatch(r'[0-9a-f]{24}',jid) for jid in job_ids):
+        raise ValueError('Shot result directory requires a generated job ID')
+    bundles=folder.parent
+    if bundles.is_symlink() or bundles.is_junction() or bundles.resolve().parent!=root:
+        raise ValueError('Shot bundles directory must be inside the work directory without links or junctions')
+    bundles.mkdir(exist_ok=True)
+    # A new bundle and its member directories must not reuse existing paths.
+    folder.mkdir()
+    results={}
+    for jid in job_ids:
+        directory=folder/jid
+        directory.mkdir()
+        results[jid]=str(directory/'result.json')
+    return results
+
 def _check_bundle(bundle,data):
     if not bundle.get('task_sha256') or file_hash(bundle['task_path'])!=bundle['task_sha256']:raise ValueError('Frozen thin bundle changed or lacks a pre-dispatch digest; restore its original input')
     if read(bundle['task_path'])!=_bundle_task(bundle,data):raise ValueError('Thin bundle no longer matches its original members/contract')
@@ -209,8 +227,8 @@ def _next_action(output,capabilities=None,available=0,reserve=1,bundle_id=None,n
             if images+j['images']>MAX_IMAGES or any(task[k]!=common[k] for k in ('instructions','result_schema')):continue
             selected.append(j);images+=j['images']
         if not selected:raise ValueError('A whole segment exceeds the conservative 34-image worker budget')
-        bid='bundle-'+uuid.uuid4().hex[:16];folder=root/'bundles'/bid;results={j['id']:str(folder/j['id']/'result.json') for j in selected}
-        b={'id':bid,'task_path':str(folder/'task.json'),'contract':contract,'jobs':[j['id'] for j in selected],'images':images,'results':results,'status':'reserved','turn_finished':False}
+        bid='bundle-'+uuid.uuid4().hex[:16];folder=root/'bundles'/bid;job_ids=[j['id'] for j in selected]
+        b={'id':bid,'task_path':str(folder/'task.json'),'contract':contract,'jobs':job_ids,'images':images,'results':_prepare_result_paths(root,folder,job_ids),'status':'reserved','turn_finished':False}
         shot.write_new(folder/'task.json',_bundle_task(b,data));b['task_sha256']=file_hash(b['task_path'])
         data['bundles'][bid]=b
         for j in selected:j.update(bundle_id=bid,status='running')
