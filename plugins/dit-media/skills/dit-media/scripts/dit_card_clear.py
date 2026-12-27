@@ -121,16 +121,20 @@ def clear_summary(plan):
     entries = plan['entries']
     root = Path(plan['snapshot']['root'])
     sources, archives = defaultdict(list), defaultdict(int)
+    nfs_mounts = set()
     for name, item in entries.items():
         sources[(str((root / name).parent), item['basis'])].append(item['identity']['size'])
     for item in plan['archive_proofs'].values():
         archives[str(Path(item['path']).parent)] += 1
+        if mount := item.get('rebound_nfs_mount'):
+            nfs_mounts.add((mount['source'], mount['point']))
     return {'card_root': str(root), 'card': plan['card'],
             'files': len(entries), 'bytes': sum(item['identity']['size'] for item in entries.values()),
             'without_backup_check': sum(item['basis'] == 'rejected' for item in entries.values()),
             'with_archive_proof': len(plan['archive_proofs']),
             'with_nfs_archive_readback_required': sum('rebound_nfs_mount' in item
                                                       for item in plan['archive_proofs'].values()),
+            'rebound_nfs_mounts': [{'source': source, 'point': point} for source, point in sorted(nfs_mounts)],
             'possible_passive_appledouble': sum('possible_appledouble' in item for item in entries.values()),
             'source_directories': [{'path': path, 'basis': basis, 'files': len(sizes), 'bytes': sum(sizes)}
                                    for (path, basis), sizes in sorted(sources.items())],
@@ -170,6 +174,8 @@ def confirm_card_path(plan, descriptor):
     card = terminal_path(root)
     sources = [(terminal_path(item['path']), item) for item in summary['source_directories']]
     archives = [(terminal_path(item['path']), item) for item in summary['formal_archive_directories']]
+    nfs_mounts = [(terminal_path(mount['source']), terminal_path(mount['point']))
+                  for mount in summary['rebound_nfs_mounts']]
     require_foreground_terminal(descriptor)
     require(termios.tcgetattr(descriptor)[3] & termios.ICANON, 'Card clear requires standard terminal line input')
     print(f'Card mount root: {card}')
@@ -182,6 +188,10 @@ def confirm_card_path(plan, descriptor):
     print('Verified formal archive directories to retain:')
     for path, item in archives:
         print(f'  {path} — {item["files"]:,} files')
+    if nfs_mounts:
+        print('Remounted NFS exports to read back:')
+        for source, point in nfs_mounts:
+            print(f'  {source} at {point}')
     if not archives:
         print('  No archive check for this rejected-only scope.')
     if summary['possible_passive_appledouble']:

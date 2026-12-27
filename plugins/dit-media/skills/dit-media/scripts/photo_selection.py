@@ -191,7 +191,7 @@ def plan_photo_selection(root, files, include_unmarked=(), skip_remaining_unmark
         flag = None
         if xmp:
             try:
-                if len(xmp) > 1 or len({path.stem for path in members}) > 1:
+                if len(xmp) > 1 or len({path.stem for path in members + xmp}) > 1:
                     raise ValueError('ambiguous same-name photo/XMP group')
                 flag = xmp_flag(root / xmp[0])
             except (ElementTree.ParseError, OSError, ValueError, LookupError) as exc:

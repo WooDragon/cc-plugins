@@ -18,7 +18,7 @@ from dit_card_clear import apply_card_clear, build_card_clear, card_clear_status
 from dit_card_volume import mac_sd
 from dit_fs import directory_identity, read_stable_sha256, record_digest, regular_identity, save_json
 from dit_transfer import build_transfer, verify_transfer
-from test_photo_selection import XMP_START
+from test_photo_selection import PHOTOMATE_DECLARATION, PHOTOMATE_STRUCTURE, XMP_START
 
 
 @unittest.skipUnless(os.name == 'posix', 'The descriptor-based execution requires POSIX')
@@ -231,6 +231,27 @@ class CardClearTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Photo and video share the rejected group name'):
             self.preview()
         self.assertTrue(all((self.card / name).exists() for name in names))
+
+    def test_casefold_collision_cannot_use_repaired_xmp_to_waive_archive(self):
+        photo = 'DCIM/Straße.JPG'
+        sidecar = 'DCIM/STRASSE.xmp'
+        self.write(photo)
+        xmp = self.write(sidecar, (XMP_START + '<r:Description dm:pick="-1">' + PHOTOMATE_STRUCTURE +
+                                   '</r:Description>' + PHOTOMATE_DECLARATION + '</r:RDF>').encode())
+        with self.assertRaisesRegex(ValueError, 'Resolve current XMP'):
+            self.preview()
+
+        old_selection = {'issues': [], 'groups': [{'group': 'DCIM/Straße', 'flag': 'rejected',
+                                                    'files': [photo, sidecar]}]}
+        with patch('dit_card_clear.plan_photo_selection', return_value=old_selection):
+            old_plan = self.preview()
+        with self.assertRaisesRegex(ValueError, 'Resolve current XMP'):
+            self.apply(old_plan)
+        self.assertTrue((self.card / photo).is_file() and xmp.is_file())
+        self.assertFalse(self.report.exists())
+
+        xmp.rename(self.card / 'DCIM/Straße.XMP')
+        self.assertEqual(clear_summary(self.preview())['without_backup_check'], 2)
 
     def test_lightroom_flag_changed_during_prior_group_leaves_entire_next_group(self):
         first, second = self.rejected(), self.rejected('DCIM/b')

@@ -1,5 +1,6 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 import errno
+from io import StringIO
 import os
 from pathlib import Path
 import select
@@ -12,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 import dit_tools
-from dit_card_clear import build_card_clear, terminal_path
+from dit_card_clear import build_card_clear, clear_summary, confirm_card_path, terminal_path
 from dit_fs import directory_identity, record_digest, save_json
 from test_photo_selection import XMP_START
 
@@ -155,6 +156,28 @@ class CardConfirmationTests(unittest.TestCase):
         for value in ('/Volumes/test\nwrong', '/Volumes/test\x1b[2J', '/Volumes/test\u202e'):
             with self.assertRaisesRegex(ValueError, 'cannot be safely confirmed'):
                 terminal_path(value)
+
+    def test_prompt_names_each_recorded_nfs_export_once(self):
+        import termios
+
+        mount = {'source': 'nas.example.test:/archive', 'point': '/Volumes/NFS archive'}
+        proofs = {name: {'path': f'{mount["point"]}/{name}', 'rebound_nfs_mount': mount}
+                  for name in ('a.jpg', 'b.jpg')}
+        plan = {**self.plan, 'archive_proofs': proofs}
+        self.assertEqual(clear_summary(plan)['rebound_nfs_mounts'], [mount])
+        output = StringIO()
+        with (patch('dit_card_clear.require_foreground_terminal'),
+              patch('termios.tcgetattr', return_value=[0, 0, 0, termios.ICANON]),
+              patch('termios.tcflush'), patch('dit_card_clear.os.read', return_value=os.fsencode(self.card) + b'\n'),
+              redirect_stdout(output)):
+            confirm_card_path(plan, 0)
+        line = f'  {terminal_path(mount["source"])} at {terminal_path(mount["point"])}'
+        self.assertEqual(output.getvalue().splitlines().count(line), 1)
+
+        unsafe = {**mount, 'source': 'nas.example.test:/bad\nexport'}
+        proofs['b.jpg']['rebound_nfs_mount'] = unsafe
+        with self.assertRaisesRegex(ValueError, 'cannot be safely confirmed'):
+            confirm_card_path(plan, 0)
 
     def test_disconnect_while_waiting_leaves_originals_and_requires_a_fresh_prompt(self):
         with self.terminal() as (_, master):
