@@ -10,6 +10,8 @@ from pathlib import Path, PurePosixPath
 import re
 import tempfile
 
+from photo_selection import plan_photo_selection
+
 FIELDS = '路径 原名 来源 大小 SHA256 校验 状态 配套 关联 备注'.split()
 
 
@@ -72,6 +74,17 @@ def verify_snapshot(path):
     previous = read_json(path)
     require(snapshot(previous['root']) == previous, 'Source files/size/mtime changed')
     return {'unchanged_files': len(previous['files'])}
+
+
+def save_photo_selection(snapshot_path, out, include_unmarked, skip_remaining_unmarked):
+    previous = read_json(snapshot_path)
+    require(previous == snapshot(previous['root']), 'Source files/size/mtime changed')
+    root = Path(previous['root'])
+    require(not Path(out).resolve().is_relative_to(root), 'Photo selection output must be outside the source')
+    data = plan_photo_selection(root, previous['files'], include_unmarked, skip_remaining_unmarked)
+    require(previous == snapshot(root), 'Source files/size/mtime changed during photo selection')
+    save_json(out, data)
+    return data
 
 
 def is_lrf_proxy(path):
@@ -459,6 +472,13 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
     p = sub.add_parser('snapshot'); p.add_argument('--root', required=True); p.add_argument('--out', required=True)
     p = sub.add_parser('check-source'); p.add_argument('--snapshot', required=True)
+    p = sub.add_parser('photo-selection', help='Plan photo transfers from a full-card snapshot')
+    p.add_argument('--snapshot', required=True)
+    p.add_argument('--out', required=True)
+    p.add_argument('--include-unmarked', action='append', default=[], metavar='GROUP',
+                   help='Archive this confirmed unmarked group (repeat for more groups)')
+    p.add_argument('--skip-remaining-unmarked', action='store_true',
+                   help='Skip unmarked groups not explicitly included')
     p = sub.add_parser('verify-fastcopy')
     for arg in ('log', 'manifest', 'out'): p.add_argument('--' + arg, required=True)
     p.add_argument('--exit-code', required=True, type=int)
@@ -478,6 +498,13 @@ def main():
         if args.command == 'snapshot':
             data = snapshot(args.root); save_json(args.out, data); result = {'files': len(data['files'])}
         elif args.command == 'check-source': result = verify_snapshot(args.snapshot)
+        elif args.command == 'photo-selection':
+            data = save_photo_selection(args.snapshot, args.out, args.include_unmarked,
+                                        args.skip_remaining_unmarked)
+            result = {k: data[k] for k in ('status', 'rule', 'counts')}
+            if data['status'] == 'blocked':
+                print(json.dumps(result, ensure_ascii=False))
+                parser.exit(1, 'ERROR: Photo selection requires review; see the output issues.\n')
         elif args.command == 'verify-fastcopy':
             data = verify_fastcopy(args.log, read_json(args.manifest), args.exit_code)
             save_json(args.out, data); result = {'verified_files': len(data['files'])}

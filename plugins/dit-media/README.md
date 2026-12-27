@@ -1,10 +1,10 @@
 # dit-media — 素材归档与 DIT
 
-按使用者现有规范，将相机视频从存储卡或备份盘归档到素材库，核对复制结果、统一同卷归位、维护近源 CSV，并按需分析或修复损坏视频。原名、历史来源与当前相对路径分别保留；不剪辑、调色或制作成片。
+按使用者现有规范归档相机视频和照片，核对复制结果、统一同卷归位、维护近源 CSV，并按需分析或修复损坏视频。照片归档读取 PhotoPicker 和 Lightroom Classic 的同名 XMP 旗标。
 
 ## 安装
 
-此插件版本为 `0.1.1`，技能位于 [`skills/dit-media/`](./skills/dit-media/)。
+此插件版本为 `0.2.0`，技能位于 [`skills/dit-media/`](./skills/dit-media/)。
 
 Claude Code：
 
@@ -26,6 +26,10 @@ npx skills add WooDragon/cc-plugins -g
 
 每次提供实际的源根、素材根及工具位置；盘符、UNC、挂载点和工具目录均无固定默认值。先读取目标库现有规范，不自动创建或迁移索引，也不自动清卡或删除媒体。工作流与命令见 [`SKILL.md`](./skills/dit-media/SKILL.md) 和[工具说明](./skills/dit-media/references/tools.md)。
 
+## 照片选片
+
+归档照片时以全卡快照读取同名 XMP。全卡有勾时归档勾选组、跳过打叉组，并列出未标记组供确认。确认没有勾时全部照片组进入归档候选。使用者可在[选片清单](./skills/dit-media/references/tools.md#照片选片清单)查看预览和确认命令。
+
 ## 索引与查询配合
 
 索引继续使用 UTF-8 BOM CSV 十列：`路径,原名,来源,大小,SHA256,校验,状态,配套,关联,备注`。当前路径、配套和关联相对于素材根；来源保留历史位置。CSV 与库内说明由原归档流程维护，格式见[索引说明](./skills/dit-media/references/index.md)。
@@ -37,7 +41,7 @@ npx skills add WooDragon/cc-plugins -g
 在技能目录运行：
 
 ```text
-python -m unittest discover -s scripts -p "test_dit_tools.py" -v
+python -m unittest discover -s scripts -p "test_*.py" -v
 python scripts/dit_tools.py --help
 ```
 
