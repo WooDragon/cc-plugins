@@ -19,6 +19,11 @@ XMP_START = (
     'xmlns:n="http://com.gentlemencoders/xmp/nitro/1.0/" '
     'xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:other="urn:unsupported">'
 )
+PHOTOMATE_STRUCTURE = ('<photomate:Structure property="label &gt; 0">'
+                       '<!-- <dm:pick>-1</dm:pick> '
+                       '<ignored xmlns:photomate="urn:fake"/> -->'
+                       '</photomate:Structure>')
+PHOTOMATE_DECLARATION = '<r:Description xmlns:photomate="urn:photomate"><photomate:Value/></r:Description>'
 
 
 class PhotoSelectionTests(unittest.TestCase):
@@ -226,6 +231,44 @@ class PhotoSelectionTests(unittest.TestCase):
         self.assertEqual(plan['counts']['picked'], 1)
         self.assertEqual(plan['counts']['unknown'], 4)
         self.assertEqual(len(plan['issues']), 4)
+
+    def test_photomate_structure_recovers_unique_binding_with_original_xmp_unchanged(self):
+        self.photo('a', '<r:Description dm:pick="1">' + PHOTOMATE_STRUCTURE + '</r:Description>' +
+                   PHOTOMATE_DECLARATION)
+        self.database('', [('a', 1)])
+        sidecar = self.root / 'a.xmp'
+        before = sidecar.read_bytes()
+
+        plan = self.plan()
+
+        self.assertEqual((plan['rule'], plan['status']), ('picked', 'ready'))
+        self.assertEqual(plan['archive_files'], ['a.ARW', 'a.JPG', 'a.xmp'])
+        self.assertEqual(sidecar.read_bytes(), before)
+
+    def test_photomate_structure_does_not_override_ambiguous_bindings_or_flag_conflicts(self):
+        for name, body in {
+            'ambiguous': PHOTOMATE_STRUCTURE + PHOTOMATE_DECLARATION +
+            '<r:Description xmlns:photomate="urn:other"/>',
+            'comment-only': PHOTOMATE_STRUCTURE,
+            'another-prefix': PHOTOMATE_STRUCTURE + PHOTOMATE_DECLARATION + '<missing:Field/>',
+            'another-element': '<photomate:Unexpected/>' + PHOTOMATE_DECLARATION,
+            'flag-namespace': '<photomate:Structure><photomate:pick>-1</photomate:pick></photomate:Structure>' +
+            '<r:Description xmlns:photomate="http://ns.adobe.com/xmp/1.0/DynamicMedia/"/>',
+            'conflicting-flags': '<r:Description dm:pick="1" n:Flag="-1"/>' +
+            PHOTOMATE_STRUCTURE + PHOTOMATE_DECLARATION,
+            'conflicting-database': '<r:Description dm:pick="1"/>' + PHOTOMATE_STRUCTURE + PHOTOMATE_DECLARATION,
+        }.items():
+            self.photo(name, body)
+        self.database('', [('conflicting-database', -1)])
+
+        plan = self.plan()
+
+        self.assertEqual((plan['status'], plan['archive_files']), ('blocked', []))
+        self.assertEqual(plan['counts']['unknown'], 6)
+        self.assertEqual(plan['counts']['rejected'], 0)
+        self.assertIn({'path': 'conflicting-flags', 'reason': 'conflicting XMP flags'}, plan['issues'])
+        self.assertIn({'path': 'photopicker.sqlite', 'group': 'conflicting-database',
+                       'reason': 'PhotoPicker record and XMP flag disagree'}, plan['issues'])
 
     def test_accepts_xmpmeta_with_rdf_and_standalone_rdf_description(self):
         self.photo('a')

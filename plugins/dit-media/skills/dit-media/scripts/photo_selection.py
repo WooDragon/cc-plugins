@@ -4,6 +4,8 @@ from contextlib import closing
 from pathlib import PurePosixPath
 import sqlite3
 from xml.etree import ElementTree
+from xml.parsers import expat
+from xml.sax.saxutils import quoteattr
 
 
 PHOTO_SUFFIXES = frozenset(
@@ -24,6 +26,7 @@ FLAG_FIELDS = {
 }
 DATABASE_NAME = 'photopicker.sqlite'
 SELECTION_VERSION = 2
+UNBOUND_PREFIX = expat.errors.codes[expat.errors.XML_ERROR_UNBOUND_PREFIX]
 
 
 def group_key(path):
@@ -41,10 +44,52 @@ def is_photo_area(path):
     return ('private', 'm4root') not in zip(parts, parts[1:])
 
 
+def parse_xmp(data):
+    try:
+        return ElementTree.fromstring(data)
+    except ElementTree.ParseError as error:
+        if error.code != UNBOUND_PREFIX:
+            raise
+
+        # Some XMP declares photomate on a later sibling but omits it on Structure.
+        # Scan actual declarations without namespace processing, then repair only that start tag.
+        parser = expat.ParserCreate()
+        namespaces = set()
+        start = None
+
+        def element(name, attributes):
+            nonlocal start
+            if 'xmlns:photomate' in attributes:
+                namespaces.add(attributes['xmlns:photomate'])
+            if (name == 'photomate:Structure' and
+                    (parser.CurrentLineNumber, parser.CurrentColumnNumber) == error.position):
+                start = parser.CurrentByteIndex
+
+        def reject_doctype(*_):
+            raise error
+
+        parser.StartElementHandler = element
+        parser.StartDoctypeDeclHandler = reject_doctype
+        try:
+            parser.Parse(data, True)
+        except expat.ExpatError:
+            raise error from None
+
+        tag = b'<photomate:Structure'
+        if start is None or not data.startswith(tag, start) or len(namespaces) != 1:
+            raise
+        namespace = namespaces.pop()
+        if not namespace or '{' + namespace + '}' in (ADOBE_DM, NITRO):
+            raise
+        declaration = f' xmlns:photomate={quoteattr(namespace)}'.encode('ascii', 'xmlcharrefreplace')
+        end = start + len(tag)
+        return ElementTree.fromstring(data[:end] + declaration + data[end:])
+
+
 def xmp_flag(path):
     if path.is_symlink() or not path.is_file():
         raise ValueError('XMP is not a regular file')
-    document = ElementTree.parse(path).getroot()
+    document = parse_xmp(path.read_bytes())
     if (document.tag not in (RDF + 'RDF', RDF + 'Description') and
             not (document.tag in XMP_META_TAGS and document.find('.//' + RDF + 'RDF') is not None)):
         raise ValueError('XML sidecar does not contain an XMP/RDF document')
