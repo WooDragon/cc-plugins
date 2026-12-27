@@ -32,6 +32,10 @@ class CardClearTests(unittest.TestCase):
         probe = patch('dit_card_clear.card_volume', return_value=self.volume)
         self.volume_probe = probe.start()
         self.addCleanup(probe.stop)
+        for name in ('card_clear_terminal', 'require_foreground_terminal', 'confirm_card_path'):
+            terminal = patch(f'dit_card_clear.{name}')
+            terminal.start()
+            self.addCleanup(terminal.stop)
         self.report = self.root / 'clear.jsonl'
 
     def write(self, name, data=b'fixture'):
@@ -270,8 +274,26 @@ class CardClearTests(unittest.TestCase):
         # Both fixture trees share a filesystem. Only the separate-volume assertion is mocked here.
         with patch('dit_card_archive.require_separate_volume'):
             plan = self.preview(names, specs)
+            summary = clear_summary(plan)
+            self.assertEqual(summary['source_directories'], [{'path': str(self.card / 'PRIVATE'), 'basis': 'archive',
+                                                               'files': 2, 'bytes': 14}])
+            self.assertEqual(summary['formal_archive_directories'], [{'path': str(library), 'files': 2}])
             with self.assertRaisesRegex(ValueError, 'exact checked index link|exact verified companion link'):
                 self.preview([names[1]], specs)
+            original = Path(primary['archive_path'])
+            moved = library / 'temporary-renamed.MP4'
+            with patch('dit_card_clear.confirm_card_path', side_effect=lambda *_: original.rename(moved)):
+                with self.assertRaises(FileNotFoundError):
+                    self.apply(plan)
+            self.assertTrue(all((self.card / name).exists() for name in names))
+            self.assertFalse(self.report.exists())
+            moved.rename(original)
+            current = dit.read_json(archive)
+            for item in current['files']:
+                item['archive_identity'] = dit.regular_identity(item['archive_path'])
+            archive.unlink()
+            save_json(archive, current)
+            plan = self.preview(names, specs)
             result = self.apply(plan)
         self.assertEqual(result['absent'], names)
         self.assertTrue(all((middle / name).exists() and (library / Path(name).name).exists() for name in names))
