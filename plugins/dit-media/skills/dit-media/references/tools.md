@@ -41,6 +41,44 @@ python dit_tools.py photo-selection --snapshot <source.json> --out <confirmed.js
 
 ## 2. 复制结果回执
 
+### 传输清单与单遍回执
+
+确认介质和目录后，给 `--paths` 一份已批准的源相对路径 JSON 数组，例如 `["DCIM/A.JPG", "DCIM/A.xmp"]`。也可直接使用 `status` 为 `ready` 的照片选片报告。每一段复制保留原相对路径，归位时再改名。全卡快照和前后 `check-source` 继续用于检查集外素材及元数据变化。
+
+```text
+python dit_tools.py transfer-plan --source-root <本段源根> --target-root <目标上尚不存在的本批临时目录> --paths <approved.json> --out <transfer.json> --files-from <copy.txt>
+python dit_tools.py transfer-check --plan <transfer.json>
+python dit_tools.py verify-transfer --plan <transfer.json> --out <receipt.json> --progress
+```
+
+`transfer-plan` 预检并独占打开两个任务输出，随后在已确认的目标父目录下独占创建本批目录，冻结源文件身份、大小和目标根身份，并在目录内写入所有权标记。任务记录与复制白名单放在源、暂存根之外。默认生成 rsync 相对路径白名单，`--list-format fastcopy` 生成 FastCopy `/srcfile` 的绝对路径列表。FastCopy 若不能保留同样的目标相对目录，按不会混名的同级子批分开传输并核对实际映射。计划写入失败时按确证身份回收本次新建的输出和空暂存。复制重试沿用同一计划，不重新认领目录。工具遇到卷身份改变（包括 NFS 重新挂载）会停止；确认真实设备或共享后再复核，在活动计划上不得静默忽略原身份。
+
+`transfer-check` 报白名单总量和实际可见的文件大小，复制进度不构成校验结果。`verify-transfer --progress` 在 stderr 报本次读回字节及已核对文件数，stdout 返回最终结构化摘要。它从文件流直接产生兼容既有 `sha256-manifest` 的回执，每个需要验证的端点最多读一遍，不预先另跑哈希文本。读取前、打开后及读取后核对文件身份并在整批结束再次核对。该回执供 `relocate-plan --receipt` 使用。
+
+经中转时，第一段完成后先校验中转。第二段可从同一个中转根拆成多个 NAS 子批。对每一个子批传 `verify-transfer --source-receipt <第一段回执>`，沿用精确对应的已验路径和身份，拒绝新增或改变的条目。在可检测文件变化的介质上只读回本段目标。Windows 或无法可靠区分修改时间与文件变化的介质会单遍重读本段源，并对照上一段的摘要。只使用本次任务工具生成的可信回执，操作期间保证批次单一写者。
+
+```text
+python dit_tools.py relocate-plan --root <素材库> --mapping <最终归位映射.json> --receipt <receipt.json> --out <move.json>
+python dit_tools.py relocate-apply --plan <move.json> --out <archive.json>
+```
+
+`relocate-apply --out` 对此类回执记录归位后的精确文件身份，供索引和清理使用。正式路径须在回执链登记的全部暂存根之外，也须在其他可识别的 DIT 暂存根之外。恢复已部分归位的旧执行时，补读先前移动的文件以建立新证据。需要额外读回时仍以原回执摘要核对。索引中的 `evidence.receipt` 指向 `archive.json`，`evidence.path` 填回执中的确切 `archive_path`。索引预检及发布各自复核正式文件身份，介质无法提供可靠变化时间时读实际文件验证摘要。发布并回读需要的索引后，再进入清理预演。
+
+### 安全清理预演
+
+`archives.json` 是最终归位证据数组。例 `[{"receipt":"<archive.json 绝对路径>","index":"<对应索引绝对路径>"}]`。归档视频须提供已发布索引，并以每个视频的确切路径、大小和 SHA-256 对账。随视频入库的配套文件可通过同一归档证据中已核实的索引行的 `配套` 精确路径对应，目录引用或无关索引行不能提供清理依据。无需索引的照片库用 `"index":null`。按多个目标归档时全部列出，覆盖该中转批次的每个已校验文件。库有既有多配套分隔符时给对应条目增加 `separator`。
+
+清理会沿回执的来源和暂存路径复核视频扩展名。若已有正式文件未保留原视频扩展名，先修正归位映射并重建回执和索引证据。
+
+```text
+python dit_tools.py cleanup-plan --transfer-plan <transfer.json> --receipt <receipt.json> --archives <archives.json> --out <cleanup.json>
+python dit_tools.py cleanup-apply --plan <cleanup.json> --confirm
+```
+
+第一条只生成预演。核对预演后，确认上面[临时副本清理](transfer.md#清理本次临时副本)的下游条件已经满足，才用 `--confirm` 删除。工具只处理由 `transfer-plan` 创建并仍可验证所有权的临时目录，再核对当前正式归档及所配置索引。匹配本批媒体或目录并通过签名检查的 AppleDouble、符合本批路径结构的 Synology `@eaDir` 预览与元数据列入预演，其他未知文件与链接、挂载或身份变化会阻断。预演到执行之间出现变化时重新复核，不能绕过保护直接删除。工具在移除所有权标记前，把收尾记录保存在清理计划旁。最后移除空目录若中断，修复权限等原因后以同一计划续跑。任务记录保留到收尾回查完成。
+
+### 原有复制工具日志方式
+
 先按 transfer.md 调用 FastCopy 并保存真实退出码。每批使用新的逐文件日志，不追加旧运行。准备期望清单：
 
 ```json
@@ -59,7 +97,7 @@ macOS/Linux 使用 rsync 时，保留一次固定源文件清单的 `shasum -a 2
 python dit_tools.py verify-sha256-manifests --source-log <source.sha256> --target-log <target.sha256> --manifest <source-target-manifest.json> --out <receipt.json>
 ```
 
-映射是 `[{"source":"<源绝对路径>","path":"<临时目标绝对路径>","size":12345}]`。结果 `sha256-manifest` 回执可作为同卷归位与索引发布证据；rsync 成功、同名或同长度均不单独构成哈希校验。
+映射是 `[{"source":"<源绝对路径>","path":"<临时目标绝对路径>","size":12345}]`。结果 `sha256-manifest` 回执可作为同卷归位与索引发布证据；rsync 成功、同名或同长度均不单独构成哈希校验。原有两类日志回执仍可用于原归位索引流程。需要串联回执复用或可执行的清理证据时，使用上面的单遍读回流程。
 
 ## 3. 同卷改名和归位
 
@@ -76,6 +114,8 @@ python dit_tools.py relocate-apply --plan <move-plan.json>
 
 新复制文件必须带回执；仅整理已有库内文件可省略 `--receipt`，此时只证明同卷归位及文件身份/大小/时间未变，不新增哈希结论。工具拒绝越界、跨卷/共享、重复目标、同名覆盖和循环映射；先全量预检，再创建必要父目录并归位。Windows 使用不覆盖的同卷重命名；POSIX 使用同卷硬链接后解除旧名称，不支持硬链接的文件系统会停止，不降级为复制。
 
+归位改名须保留主视频的扩展名，允许大小写变化，例如 `.MP4` 改为 `.mp4`。配套文件仍使用各自的归位映射。
+
 中断后保留计划，再次调用同一计划按文件身份检查已完成项。多文件操作不具备整体事务性；身份无法确认就停止，不盲目重跑。目录级关联变更需在索引变更清单中明确填写。不会自动删除空目录或媒体。
 
 ## 4. 索引预检与发布
@@ -88,7 +128,7 @@ python dit_tools.py relocate-apply --plan <move-plan.json>
 {"evidence":{"receipt":"<回执绝对路径>","path":"<回执中的已验证临时目标绝对路径>"}}
 ```
 
-这只是变更项中的附加字段，不能单独作为完整变更项。工具核对回执的哈希、大小及最终文件修改时间；调用顺序必须是校验回执→同卷归位→索引发布。原有历史哈希可以保留，不把仅改名说成重新校验。无哈希证据时保留 SHA256 空值并如实填写校验方式。
+这只是变更项中的附加字段，不能单独作为完整变更项。上例中的临时目标路径适用于原有日志回执，工具核对哈希、大小及最终文件修改时间。采用单遍读回的新流程时，改用归位后的 `archive.json` 和最终 `archive_path`。调用顺序为复制校验→同卷归位→索引发布。原有历史哈希可以保留，不把仅改名说成重新校验。无哈希证据时保留 SHA256 空值并如实填写校验方式。
 
 ```text
 python dit_tools.py index-plan --root <素材根> --index <素材.csv> --changes <changes.json> --out <index-plan.json>

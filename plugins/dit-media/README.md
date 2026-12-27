@@ -4,7 +4,7 @@
 
 ## 安装
 
-此插件版本为 `0.2.1`，技能位于 [`skills/dit-media/`](./skills/dit-media/)。
+此插件版本为 `0.3.0`，技能位于 [`skills/dit-media/`](./skills/dit-media/)。
 
 Claude Code：
 
@@ -27,6 +27,8 @@ npx skills add WooDragon/cc-plugins -g
 每次提供实际的源根、素材根及工具位置；盘符、UNC、挂载点和工具目录均无固定默认值。先读取目标库现有规范，不自动创建或迁移索引，也不自动清卡或删除媒体。工作流与命令见 [`SKILL.md`](./skills/dit-media/SKILL.md) 和[工具说明](./skills/dit-media/references/tools.md)。
 
 目标库允许时，依次优先使用可用的移动硬盘、本机磁盘和 NAS 同卷临时目录。归档校验及相应下游处理完成后，按记录清理本次临时副本。详见[传输路径与清理](./skills/dit-media/references/transfer.md#选择传输路径)。
+
+新批次可使用[传输清单和单遍回执](./skills/dit-media/references/tools.md#传输清单与单遍回执)生成复制白名单、查询落盘进度、校验并衔接归位与清理。复制仍由 rsync 或 FastCopy 执行。
 
 ## 照片选片
 
