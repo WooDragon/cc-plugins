@@ -7,9 +7,9 @@ import stat
 
 from dit_fs import (checked_lstat, directory_identity, read_json, read_stable_sha256, record_digest,
                     regular_identity, require, scoped_path, stat_identity)
-from dit_transfer import (ARCHIVE_RECEIPT_VERSION, MARKER, SHA256, outside_roots, owned_stage, ownership,
-                          receipt_files, recorded_stages, require_final_destinations, stage_root, within_staging)
-from photo_selection import VIDEO_SUFFIXES
+from dit_transfer import (ARCHIVE_RECEIPT_VERSION, MARKER, SHA256, check_video_extension, outside_roots,
+                          owned_stage, ownership, receipt_files, recorded_stages, require_final_destinations,
+                          stage_root, within_staging)
 
 
 THUMBNAIL = re.compile(r'SYNOPHOTO_THUMB_(?:XL|M|SM|RAW|L|S|XS)\.jpg')
@@ -85,7 +85,7 @@ def inventory(root, files):
     return found
 
 
-def check_index(root, path, items, separator, read_csv):
+def check_index(root, path, items, videos, separator, read_csv):
     index = Path(path).resolve(strict=True)
     require(index.is_relative_to(root), 'Archive index must be inside its library root')
     before = regular_identity(index)
@@ -107,8 +107,9 @@ def check_index(root, path, items, separator, read_csv):
             indexed.add(name)
             companions.update(row['配套'].split(separator) if separator else [row['配套']])
     for item in items:
-        name = Path(item['archive_path']).relative_to(root).as_posix()
-        require(name in indexed or (Path(name).suffix.casefold() not in VIDEO_SUFFIXES and name in companions),
+        dest = Path(item['archive_path'])
+        name = dest.relative_to(root).as_posix()
+        require(name in indexed or (dest not in videos and name in companions),
                 f'Archive file not present in configured index or exact verified companion link: {name}')
 
 
@@ -124,7 +125,7 @@ def archive_proof(stage, plan, files, archives, read_csv, verify_content=False):
         root = Path(data['root'])
         require(root.is_absolute() and root.resolve(strict=True) == root and
                 directory_identity(root) == data['root_identity'], 'Archive root or volume changed')
-        accepted = []
+        accepted, videos = [], set()
         for item in data['files']:
             path = item['path'] if item['path'] in files else item['source']
             if path not in files:
@@ -140,6 +141,8 @@ def archive_proof(stage, plan, files, archives, read_csv, verify_content=False):
                     not dest.is_relative_to(Path(plan['source_root'])) and dest not in final_destinations,
                     f'Final archive is outside its library, overlaps a source or is duplicated: {dest}')
             scoped_path(root, dest.relative_to(root).as_posix())
+            if check_video_extension(dest, expected['source'], expected['path'], item['source'], item['path']):
+                videos.add(dest)
             identity = item['archive_identity']
             require(regular_identity(dest) == identity, f'Archived file changed: {dest}')
             if verify_content and (os.name == 'nt' or not item.get('usable_change_time')):
@@ -150,10 +153,9 @@ def archive_proof(stage, plan, files, archives, read_csv, verify_content=False):
         require(accepted, 'An archive receipt covers no file from this stage')
         require_final_destinations((Path(item['archive_path']) for item in accepted), staging_roots)
         if spec['index'] is not None:
-            check_index(root, spec['index'], accepted, spec.get('separator'), read_csv)
+            check_index(root, spec['index'], accepted, videos, spec.get('separator'), read_csv)
         else:
-            require(not any(Path(item['archive_path']).suffix.casefold() in VIDEO_SUFFIXES for item in accepted),
-                    'A video archive requires its published index for cleanup')
+            require(not videos, 'A video archive requires its published index for cleanup')
         bound.append(record_digest(data))
     require(covered == files.keys(), 'Missing final archive proof for one or more staged files')
     return bound

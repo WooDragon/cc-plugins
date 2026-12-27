@@ -195,6 +195,63 @@ class TransferTests(unittest.TestCase):
         self.assertTrue(all(Path(item['archive_path']).exists() for item in finals))
         self.assertEqual({p: (self.card / p).read_bytes() for p in self.media}, self.media)
 
+    def test_direct_video_relocation_preserves_extension_at_plan_and_apply(self):
+        sidecar = 'PRIVATE/电影M01.XML'
+        self.write(self.card / sidecar, b'<metadata/>')
+        library = self.root / 'library'
+        library.mkdir()
+        stage = library / 'stage'
+        transfer, _ = self.plan(self.card, stage, [self.video, sidecar], 'direct')
+        self.copy(transfer)
+        staged, receipt = self.receipt(transfer, 'direct')
+        mapping = [{'source': str(stage / self.video), 'destination': str(library / 'published/movie.mp4')},
+                   {'source': str(stage / sidecar), 'destination': str(library / 'published/movie.xml')}]
+        move = dit.relocation_plan(library, mapping, receipt)
+        proof = self.records / 'archive.json'
+        for name in ('movie.MOV', 'movie', 'movie.MP4.tmp'):
+            destination = str(library / 'published' / name)
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, r'must keep the \.mp4 extension'):
+                dit.relocation_plan(library, [{**mapping[0], 'destination': destination}, mapping[1]], receipt)
+        changed = {**move, 'files': [{**move['files'][0], 'destination': destination}, move['files'][1]]}
+        with self.assertRaisesRegex(ValueError, r'must keep the \.mp4 extension'):
+            dit.apply_relocation(changed, self.records / 'move.json', proof)
+        self.assertTrue((stage / self.video).exists() and (stage / sidecar).exists())
+        self.assertFalse((library / 'published').exists() or proof.exists())
+
+        dit.apply_relocation(move, self.records / 'move.json', proof)
+        self.assertEqual((library / 'published/movie.mp4').read_bytes(), self.media[self.video])
+        self.assertEqual((library / 'published/movie.xml').read_bytes(), b'<metadata/>')
+        with self.assertRaisesRegex(ValueError, 'requires its published index'):
+            build_cleanup(transfer, staged, [{'receipt': str(proof), 'index': None}], dit.read_csv)
+
+    def test_split_cleanup_rejects_previous_receipt_with_changed_video_extension(self):
+        middle = self.root / 'middle'
+        first, _ = self.plan(self.card, middle, [self.video], 'first')
+        self.copy(first)
+        prior, _ = self.receipt(first, 'first')
+        library = self.root / 'library'
+        library.mkdir()
+        second, _ = self.plan(middle, library / 'stage', [self.video], 'second')
+        self.copy(second)
+        staged, receipt = self.receipt(second, 'second', prior)
+        item = staged['files'][0]
+        destination = library / 'movie.MP4.tmp'
+        with self.assertRaisesRegex(ValueError, r'must keep the \.mp4 extension'):
+            dit.relocation_plan(library, [{'source': item['path'], 'destination': str(destination)}], receipt)
+
+        # Reproduce a receipt issued before the video extension check existed.
+        Path(item['path']).rename(destination)
+        old_proof = self.records / 'previous-archive.json'
+        dit.save_json(old_proof, {'version': dit.ARCHIVE_RECEIPT_VERSION, 'kind': 'dit-archive-receipt',
+                                 'root': str(library), 'root_identity': dit.directory_identity(library),
+                                 'staging_roots': staged['staging_roots'], 'files': [
+                                     {**item, 'archive_path': str(destination),
+                                      'archive_identity': dit.regular_identity(destination)}]})
+        with self.assertRaisesRegex(ValueError, r'must keep the \.mp4 extension'):
+            build_cleanup(first, prior, [{'receipt': str(old_proof), 'index': None}], dit.read_csv)
+        self.assertTrue((middle / self.video).exists())
+        self.assertEqual(destination.read_bytes(), self.media[self.video])
+
     def test_video_cleanup_requires_exact_primary_and_companion_on_that_verified_row(self):
         sidecar = 'PRIVATE/电影M01.XML'
         self.write(self.card / sidecar, b'<metadata/>')

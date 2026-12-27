@@ -12,12 +12,24 @@ from uuid import uuid4
 
 from dit_fs import (checked_lstat, directory_identity, read_json, read_stable_sha256, record_digest,
                     regular_identity, relative_parts, require)
+from photo_selection import VIDEO_SUFFIXES
 
 
 MARKER = '.dit-stage.json'
 READBACK = 'dit-transfer-readback'
 ARCHIVE_RECEIPT_VERSION = 2
 SHA256 = re.compile(r'[A-Fa-f0-9]{64}')
+
+
+def check_video_extension(destination, *sources):
+    """Preserve a known source video extension and identify destinations needing an index."""
+    suffix = Path(destination).suffix.casefold()
+    for source in sources:
+        if source:
+            original = Path(source).suffix.casefold()
+            require(original not in VIDEO_SUFFIXES or suffix == original,
+                    f'Video relocation must keep the {original} extension: {destination}')
+    return suffix in VIDEO_SUFFIXES
 
 
 def paths_in(root, names, missing_ok=False):

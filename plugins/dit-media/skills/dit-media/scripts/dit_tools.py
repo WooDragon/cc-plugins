@@ -13,9 +13,9 @@ import tempfile
 from dit_cleanup import apply_cleanup, build_cleanup
 from dit_fs import (directory_identity, read_json, read_stable_sha256, regular_identity,
                     relative_parts, require, save_json)
-from dit_transfer import (ARCHIVE_RECEIPT_VERSION, READBACK, build_transfer, outside_roots, owned_stage,
-                          recorded_stages, require_final_destinations, transfer_progress, verify_transfer,
-                          within_staging)
+from dit_transfer import (ARCHIVE_RECEIPT_VERSION, READBACK, build_transfer, check_video_extension,
+                          outside_roots, owned_stage, recorded_stages, require_final_destinations,
+                          transfer_progress, verify_transfer, within_staging)
 from photo_selection import plan_photo_selection
 
 FIELDS = '路径 原名 来源 大小 SHA256 校验 状态 配套 关联 备注'.split()
@@ -265,6 +265,7 @@ def check_evidence(root, operation, before, after):
     target = relative(root, after['路径'])
     if archive:
         require(str(target) == entry['archive_path'], 'Indexed path does not match the final archive path')
+        check_video_extension(target, entry['source'], entry['path'])
         require_final_destinations([target], recorded_stages(receipt))
         actual, expected = regular_identity(target), entry['archive_identity']
         reliable = os.name != 'nt' and entry.get('usable_change_time') is True
@@ -407,10 +408,11 @@ def relocation_plan(root, mapping, receipt=None):
         while not ancestor.exists(): ancestor = ancestor.parent
         require(src.anchor.casefold() == dest.anchor.casefold() and
                 identity['device'] == ancestor.stat().st_dev, 'Cross-volume/share relocation forbidden')
+        verified = proof.get(key(src), {})
         if receipt:
-            verified = proof.get(key(src))
             require(verified and all(verified[k] == identity[k] for k in ('size', 'mtime_ns')),
                     'Receipt missing or staged file changed')
+        check_video_extension(dest, src, verified.get('source'), verified.get('path'))
         entry = {'source': str(src), 'destination': str(dest), 'identity': identity}
         if readback:
             require(src.is_relative_to(stage) and str(src) == verified['path'] and
@@ -428,6 +430,8 @@ def relocation_plan(root, mapping, receipt=None):
 
 def relocation_state(root, entry):
     src, dest = scoped(root, entry['source']), scoped(root, entry['destination'])
+    verified = entry.get('verified', {})
+    check_video_extension(dest, src, verified.get('source'), verified.get('path'))
     expected = entry['identity']
     if src.exists():
         require(src.is_file() and file_identity(src) == expected, 'Source changed since planning')

@@ -68,6 +68,8 @@ python dit_tools.py relocate-apply --plan <move.json> --out <archive.json>
 
 `archives.json` 是最终归位证据数组。例 `[{"receipt":"<archive.json 绝对路径>","index":"<对应索引绝对路径>"}]`。归档视频须提供已发布索引，并以每个视频的确切路径、大小和 SHA-256 对账。随视频入库的配套文件可通过同一归档证据中已核实的索引行的 `配套` 精确路径对应，目录引用或无关索引行不能提供清理依据。无需索引的照片库用 `"index":null`。按多个目标归档时全部列出，覆盖该中转批次的每个已校验文件。库有既有多配套分隔符时给对应条目增加 `separator`。
 
+清理会沿回执的来源和暂存路径复核视频扩展名。若已有正式文件未保留原视频扩展名，先修正归位映射并重建回执和索引证据。
+
 ```text
 python dit_tools.py cleanup-plan --transfer-plan <transfer.json> --receipt <receipt.json> --archives <archives.json> --out <cleanup.json>
 python dit_tools.py cleanup-apply --plan <cleanup.json> --confirm
@@ -111,6 +113,8 @@ python dit_tools.py relocate-apply --plan <move-plan.json>
 ```
 
 新复制文件必须带回执；仅整理已有库内文件可省略 `--receipt`，此时只证明同卷归位及文件身份/大小/时间未变，不新增哈希结论。工具拒绝越界、跨卷/共享、重复目标、同名覆盖和循环映射；先全量预检，再创建必要父目录并归位。Windows 使用不覆盖的同卷重命名；POSIX 使用同卷硬链接后解除旧名称，不支持硬链接的文件系统会停止，不降级为复制。
+
+归位改名须保留主视频的扩展名，允许大小写变化，例如 `.MP4` 改为 `.mp4`。配套文件仍使用各自的归位映射。
 
 中断后保留计划，再次调用同一计划按文件身份检查已完成项。多文件操作不具备整体事务性；身份无法确认就停止，不盲目重跑。目录级关联变更需在索引变更清单中明确填写。不会自动删除空目录或媒体。
 
