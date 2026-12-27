@@ -556,9 +556,9 @@ def main():
     scope.add_argument('--paths', help='Approved card-relative paths as a JSON array')
     scope.add_argument('--rejected-only', action='store_true', help='Propose all explicitly rejected photo groups')
     p.add_argument('--archives', help='Formal archive evidence for the selected non-rejected files')
-    p = sub.add_parser('card-clear-apply', help='Delete reviewed originals after explicit confirmation')
+    p = sub.add_parser('card-clear-apply', help='Confirm the exact card mount path interactively before deleting')
     p.add_argument('--plan', required=True)
-    p.add_argument('--confirm', required=True, metavar='PLAN_SHA256')
+    p.add_argument('--confirm', required=True, metavar='PLAN_SHA256', help='Reviewed plan digest; the terminal also asks for the card root')
     p.add_argument('--report', required=True, help='New off-card JSON Lines execution report')
     p = sub.add_parser('card-clear-check', help='Identify a card or reconcile it with a clear preview without writing')
     check = p.add_mutually_exclusive_group(required=True)
@@ -635,7 +635,8 @@ def main():
             save_json(record_destination(out, root, data['archive_proofs']), data)
             result = clear_summary(data)
         elif args.command == 'card-clear-apply':
-            result = apply_card_clear(read_json(args.plan), args.confirm, args.report, snapshot, read_csv)
+            result = apply_card_clear(read_json(args.plan), args.confirm, args.report, snapshot, read_csv,
+                                      plan_path=args.plan)
         elif args.command == 'card-clear-check':
             result = (card_clear_status(read_json(args.plan), snapshot) if args.plan
                       else inspect_card(args.card_root, snapshot))

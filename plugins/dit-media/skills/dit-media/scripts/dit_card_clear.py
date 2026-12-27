@@ -3,6 +3,8 @@ from collections import defaultdict
 import json
 import os
 from pathlib import Path, PurePosixPath
+import sys
+import unicodedata
 
 from dit_card_archive import archive_proofs
 from dit_card_volume import appledouble, card_directory, card_file, card_parent, card_volume, sqlite_guard
@@ -115,11 +117,84 @@ def build_card_clear(root, baseline, paths, archives, snapshot, read_csv):
 
 def clear_summary(plan):
     entries = plan['entries']
-    return {'files': len(entries), 'bytes': sum(item['identity']['size'] for item in entries.values()),
+    root = Path(plan['snapshot']['root'])
+    sources, archives = defaultdict(list), defaultdict(int)
+    for name, item in entries.items():
+        sources[(str((root / name).parent), item['basis'])].append(item['identity']['size'])
+    for item in plan['archive_proofs'].values():
+        archives[str(Path(item['path']).parent)] += 1
+    return {'card_root': str(root), 'card': plan['card'],
+            'files': len(entries), 'bytes': sum(item['identity']['size'] for item in entries.values()),
             'without_backup_check': sum(item['basis'] == 'rejected' for item in entries.values()),
             'with_archive_proof': len(plan['archive_proofs']),
             'possible_passive_appledouble': sum('possible_appledouble' in item for item in entries.values()),
+            'source_directories': [{'path': path, 'basis': basis, 'files': len(sizes), 'bytes': sum(sizes)}
+                                   for (path, basis), sizes in sorted(sources.items())],
+            'formal_archive_directories': [{'path': path, 'files': count} for path, count in sorted(archives.items())],
             'plan_sha256': record_digest(plan)}
+
+
+def require_foreground_terminal(descriptor):
+    try:
+        foreground = os.tcgetpgrp(descriptor) == os.getpgrp()
+    except OSError:
+        foreground = False
+    require(foreground, 'Card clear requires the same connected foreground terminal for this invocation')
+
+
+def card_clear_terminal():
+    require(os.name == 'posix' and all(stream and stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr)),
+            'Card clear requires an interactive terminal without pipes or redirection')
+    descriptors = [stream.fileno() for stream in (sys.stdin, sys.stdout, sys.stderr)]
+    require(len({os.ttyname(descriptor) for descriptor in descriptors}) == 1,
+            'Card clear input and output must use the same interactive terminal')
+    require_foreground_terminal(descriptors[0])
+    return descriptors[0]
+
+
+def terminal_path(path):
+    require(not any(unicodedata.category(character) in ('Cc', 'Cf', 'Cs') for character in path),
+            'A card clear path contains characters that cannot be safely confirmed in a terminal')
+    return json.dumps(path, ensure_ascii=False)
+
+
+def confirm_card_path(plan, descriptor):
+    import termios
+
+    summary = clear_summary(plan)
+    root = summary['card_root']
+    card = terminal_path(root)
+    sources = [(terminal_path(item['path']), item) for item in summary['source_directories']]
+    archives = [(terminal_path(item['path']), item) for item in summary['formal_archive_directories']]
+    require_foreground_terminal(descriptor)
+    require(termios.tcgetattr(descriptor)[3] & termios.ICANON, 'Card clear requires standard terminal line input')
+    print(f'Card mount root: {card}')
+    print(f'Card device: {json.dumps(summary["card"], ensure_ascii=True, sort_keys=True)}')
+    print(f'Approved originals: {summary["files"]:,} files, {summary["bytes"]:,} bytes')
+    print('Card directories with approved files:')
+    for path, item in sources:
+        basis = 'rejected, backup check waived' if item['basis'] == 'rejected' else 'verified formal archive required'
+        print(f'  {path} — {item["files"]:,} files, {item["bytes"]:,} bytes ({basis})')
+    print('Verified formal archive directories to retain:')
+    for path, item in archives:
+        print(f'  {path} — {item["files"]:,} files')
+    if not archives:
+        print('  No archive check for this rejected-only scope.')
+    if summary['possible_passive_appledouble']:
+        print(f'System-side AppleDouble removal may accompany {summary["possible_passive_appledouble"]:,} files.')
+    sys.stdout.flush()
+    try:
+        termios.tcflush(descriptor, termios.TCIFLUSH)  # Ignore input queued before the prompt.
+        print('Type the exact card mount root to permanently delete the listed originals, or press Enter to cancel:',
+              flush=True)
+        expected = os.fsencode(root) + b'\n'
+        answer = os.read(descriptor, len(expected) + 1)
+    except KeyboardInterrupt as exc:
+        raise ValueError('Card clear cancelled before deletion') from exc
+    except termios.error as exc:
+        raise ValueError('Card clear terminal disconnected before deletion') from exc
+    require(answer == expected, 'Card clear cancelled or card mount path did not match exactly')
+    require_foreground_terminal(descriptor)
 
 
 def checked_card_root(plan):
@@ -161,7 +236,7 @@ def require_current_rejection(root, xmp, parent, device, files, database):
             f'Rejected XMP evidence changed before removing the group: {xmp}')
 
 
-def unlink_approved(root, root_fd, plan, entries, record, removed):
+def unlink_approved(root, root_fd, plan, entries, record, removed, terminal):
     identity = plan['card']['root_identity']
     device = identity['device']
     databases = plan['rejection_databases']
@@ -191,6 +266,7 @@ def unlink_approved(root, root_fd, plan, entries, record, removed):
                 for name in names:
                     checked_entry(parent, PurePosixPath(name).name, device, entries[name])
         for name in names:
+            require_foreground_terminal(terminal)
             proof = plan['archive_proofs'].get(name)
             if proof:
                 require(regular_identity(proof['path']) == proof['identity'],
@@ -231,7 +307,8 @@ def card_clear_status(plan, snapshot):
             'passive_appledouble_absent': sorted(expected_hidden - files.keys())}
 
 
-def apply_card_clear(plan, confirmation, report, snapshot, read_csv):
+def apply_card_clear(plan, confirmation, report, snapshot, read_csv, *, plan_path=None):
+    terminal = card_clear_terminal()
     require(confirmation == record_digest(plan), 'Confirmation must match the reviewed card clear plan SHA-256')
     root = checked_card_root(plan)
     require(plan['entries'], 'This card clear plan has no approved files')
@@ -253,17 +330,28 @@ def apply_card_clear(plan, confirmation, report, snapshot, read_csv):
                 flags == plan['flag_evidence'],
                 'Approved card identities or flag evidence changed since preview')
         proofs = plan['archive_proofs']
+        archived = archive_entries(entries)
+        require(archive_proofs(root, archived, plan['archives'], read_csv) == proofs,
+                'Final archive paths or evidence changed since preview')
+        confirm_card_path(plan, terminal)
+        require(plan_path is None or record_digest(read_json(plan_path)) == confirmation,
+                'The card clear plan changed during confirmation; review and confirm a fresh plan')
+        require(checked_card_root(plan) == root and snapshot(root, same_volume=True) == baseline,
+                'Card files or mount changed during confirmation')
         for name, item in plan['entries'].items():
             expected = item.get('source_sha256') if item['basis'] == 'rejected' else proofs[name]['sha256']
             actual = flags[name] if name in flags else read_stable_sha256(root / name, item['identity'])
             require(expected and actual == expected,
                     f'Card file content changed since preview or archival: {name}')
-        require(archive_proofs(root, archive_entries(entries), plan['archives'], read_csv, verify_content=True) == proofs,
+        require(archive_proofs(root, archived, plan['archives'], read_csv, verify_content=True) == proofs,
                 'Final archive evidence changed since preview')
         require(checked_card_root(plan) == root and snapshot(root, same_volume=True) == baseline and
                 source_evidence(root, baseline['files'], selection) == plan['flag_evidence'] and
                 rejection_databases(handle, device, entries, baseline['files']) == plan['rejection_databases'],
                 'Card files, mount or flags changed before deletion')
+        require(plan_path is None or record_digest(read_json(plan_path)) == confirmation,
+                'The card clear plan changed before deletion; review and confirm a fresh plan')
+        require_foreground_terminal(terminal)
         with report.open('x', encoding='utf-8', newline='\n') as log:
             def record(event):
                 log.write(json.dumps(event, ensure_ascii=False) + '\n')
@@ -273,7 +361,7 @@ def apply_card_clear(plan, confirmation, report, snapshot, read_csv):
             os.fsync(log.fileno())
             removed = []
             try:
-                unlink_approved(root, handle, plan, entries, record, removed)
+                unlink_approved(root, handle, plan, entries, record, removed, terminal)
             finally:
                 record({'event': 'stopped' if len(removed) != len(entries) else 'end', 'removed': removed})
                 os.fsync(log.fileno())
