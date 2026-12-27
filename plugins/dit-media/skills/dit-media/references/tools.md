@@ -51,9 +51,9 @@ python dit_tools.py transfer-check --plan <transfer.json>
 python dit_tools.py verify-transfer --plan <transfer.json> --out <receipt.json> --progress
 ```
 
-`transfer-plan` 在已确认的目标父目录下独占创建本批目录，冻结源文件身份、大小和目标根身份，并在目录内写入所有权标记。任务记录与复制白名单放在源、暂存根之外。默认生成 rsync 相对路径白名单，`--list-format fastcopy` 生成 FastCopy `/srcfile` 的绝对路径列表。FastCopy 若不能保留同样的目标相对目录，按不会混名的同级子批分开传输并核对实际映射。重试沿用同一计划，不重新认领目录。工具遇到卷身份改变（包括 NFS 重新挂载）会停止；确认真实设备或共享后再复核，在活动计划上不得静默忽略原身份。
+`transfer-plan` 预检并独占打开两个任务输出，随后在已确认的目标父目录下独占创建本批目录，冻结源文件身份、大小和目标根身份，并在目录内写入所有权标记。任务记录与复制白名单放在源、暂存根之外。默认生成 rsync 相对路径白名单，`--list-format fastcopy` 生成 FastCopy `/srcfile` 的绝对路径列表。FastCopy 若不能保留同样的目标相对目录，按不会混名的同级子批分开传输并核对实际映射。计划写入失败时按确证身份回收本次新建的输出和空暂存。复制重试沿用同一计划，不重新认领目录。工具遇到卷身份改变（包括 NFS 重新挂载）会停止；确认真实设备或共享后再复核，在活动计划上不得静默忽略原身份。
 
-`transfer-check` 报白名单总量和实际可见的文件大小，复制进度不构成校验结果。`verify-transfer --progress` 在 stderr 报本次读回字节及已核对文件数，stdout 返回最终结构化摘要。它从文件流直接产生兼容既有 `sha256-manifest` 的回执，每个需要验证的端点最多读一遍，不预先另跑哈希文本。读取前、打开后及读取后核对文件身份并在整批结束再次核对。回执继续供 `relocate-plan --receipt` 和索引使用。
+`transfer-check` 报白名单总量和实际可见的文件大小，复制进度不构成校验结果。`verify-transfer --progress` 在 stderr 报本次读回字节及已核对文件数，stdout 返回最终结构化摘要。它从文件流直接产生兼容既有 `sha256-manifest` 的回执，每个需要验证的端点最多读一遍，不预先另跑哈希文本。读取前、打开后及读取后核对文件身份并在整批结束再次核对。该回执供 `relocate-plan --receipt` 使用。
 
 经中转时，第一段完成后先校验中转。第二段可从同一个中转根拆成多个 NAS 子批。对每一个子批传 `verify-transfer --source-receipt <第一段回执>`，沿用精确对应的已验路径和身份，拒绝新增或改变的条目。在可检测文件变化的介质上只读回本段目标。Windows 或无法可靠区分修改时间与文件变化的介质会单遍重读本段源，并对照上一段的摘要。只使用本次任务工具生成的可信回执，操作期间保证批次单一写者。
 
@@ -62,7 +62,7 @@ python dit_tools.py relocate-plan --root <素材库> --mapping <最终归位映�
 python dit_tools.py relocate-apply --plan <move.json> --out <archive.json>
 ```
 
-`relocate-apply --out` 对此类回执记录归位后的精确文件身份，作为清理证据。恢复已部分归位的旧执行时，补读先前移动的文件以建立新证据。需要额外读回时仍以原回执摘要核对。按原流程发布需要的索引并回读，再进入清理预演。
+`relocate-apply --out` 对此类回执记录归位后的精确文件身份，供索引和清理使用。恢复已部分归位的旧执行时，补读先前移动的文件以建立新证据。需要额外读回时仍以原回执摘要核对。索引中的 `evidence.receipt` 指向 `archive.json`，`evidence.path` 填回执中的确切 `archive_path`。索引预检及发布各自复核正式文件身份，介质无法提供可靠变化时间时读实际文件验证摘要。发布并回读需要的索引后，再进入清理预演。
 
 ### 安全清理预演
 
@@ -73,7 +73,7 @@ python dit_tools.py cleanup-plan --transfer-plan <transfer.json> --receipt <rece
 python dit_tools.py cleanup-apply --plan <cleanup.json> --confirm
 ```
 
-第一条只生成预演。核对预演后，确认上面[临时副本清理](transfer.md#清理本次临时副本)的下游条件已经满足，才用 `--confirm` 删除。工具只处理由 `transfer-plan` 创建并仍可验证所有权的临时目录，再核对当前正式归档及所配置索引。匹配本批媒体或目录并通过签名检查的 AppleDouble、符合本批路径结构的 Synology `@eaDir` 预览与元数据列入预演，其他未知文件与链接、挂载或身份变化会阻断。预演到执行之间出现变化时重新复核，不能绕过保护直接删除。任务记录保留到收尾回查完成。
+第一条只生成预演。核对预演后，确认上面[临时副本清理](transfer.md#清理本次临时副本)的下游条件已经满足，才用 `--confirm` 删除。工具只处理由 `transfer-plan` 创建并仍可验证所有权的临时目录，再核对当前正式归档及所配置索引。匹配本批媒体或目录并通过签名检查的 AppleDouble、符合本批路径结构的 Synology `@eaDir` 预览与元数据列入预演，其他未知文件与链接、挂载或身份变化会阻断。预演到执行之间出现变化时重新复核，不能绕过保护直接删除。工具在移除所有权标记前，把收尾记录保存在清理计划旁。最后移除空目录若中断，修复权限等原因后以同一计划续跑。任务记录保留到收尾回查完成。
 
 ### 原有复制工具日志方式
 
@@ -124,7 +124,7 @@ python dit_tools.py relocate-apply --plan <move-plan.json>
 {"evidence":{"receipt":"<回执绝对路径>","path":"<回执中的已验证临时目标绝对路径>"}}
 ```
 
-这只是变更项中的附加字段，不能单独作为完整变更项。工具核对回执的哈希、大小及最终文件修改时间；调用顺序必须是校验回执→同卷归位→索引发布。原有历史哈希可以保留，不把仅改名说成重新校验。无哈希证据时保留 SHA256 空值并如实填写校验方式。
+这只是变更项中的附加字段，不能单独作为完整变更项。上例中的临时目标路径适用于原有日志回执，工具核对哈希、大小及最终文件修改时间。采用单遍读回的新流程时，改用归位后的 `archive.json` 和最终 `archive_path`。调用顺序为复制校验→同卷归位→索引发布。原有历史哈希可以保留，不把仅改名说成重新校验。无哈希证据时保留 SHA256 空值并如实填写校验方式。
 
 ```text
 python dit_tools.py index-plan --root <素材根> --index <素材.csv> --changes <changes.json> --out <index-plan.json>

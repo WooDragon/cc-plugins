@@ -244,18 +244,35 @@ def check_evidence(root, operation, before, after):
     proof = operation.get('evidence')
     require(proof, 'New/changed SHA256 or verification claim requires a verified receipt')
     receipt = read_json(proof['receipt'])
-    require(receipt.get('kind') in ('fastcopy-sha256', 'sha256-manifest'), 'Unsupported evidence type')
-    candidates = [f for f in receipt['files'] if key(f['path']) == key(proof['path'])]
+    archive = receipt.get('kind') == 'dit-archive-receipt'
+    if archive:
+        require(receipt.get('version') == 1 and Path(receipt['root']) == root and
+                directory_identity(root) == receipt['root_identity'], 'Archive receipt belongs to another library')
+    else:
+        require(receipt.get('method') is None and 'transfer' not in receipt and
+                receipt.get('kind') in ('fastcopy-sha256', 'sha256-manifest'),
+                'Use the relocation archive receipt for a DIT readback transfer')
+    field = 'archive_path' if archive else 'path'
+    require(Path(proof['path']).is_absolute(), 'Receipt evidence path must be absolute')
+    candidates = [item for item in receipt['files'] if key(item[field]) == key(proof['path'])]
     require(len(candidates) == 1, 'Receipt path missing or duplicated')
     entry = candidates[0]
     require(entry['sha256'].upper() == after['SHA256'].upper() and entry['size'] == int(after['大小']),
             'Receipt hash/size does not match indexed file')
-    require(after['路径'] and relative(root, after['路径']).stat().st_mtime_ns == entry['mtime_ns'],
-            'Current file timestamp differs from verified receipt')
-    if receipt.get('method') == READBACK:
-        actual = file_identity(relative(root, after['路径']))
-        require(all(actual[name] == entry['identity'][name] for name in actual),
-                'Indexed file identity differs from DIT readback receipt')
+    require(after['路径'], 'Indexed file is missing')
+    target = relative(root, after['路径'])
+    if archive:
+        require(str(target) == entry['archive_path'], 'Indexed path does not match the final archive path')
+        actual, expected = regular_identity(target), entry['archive_identity']
+        reliable = os.name != 'nt' and entry.get('usable_change_time') is True
+        keys = actual if reliable else ('size', 'device', 'inode', 'mtime_ns')
+        require(all(actual[name] == expected[name] for name in keys),
+                'Indexed file identity differs from the final archive receipt')
+        if not reliable:
+            require(read_stable_sha256(target, actual) == entry['sha256'], 'Indexed file digest differs from archive receipt')
+    else:
+        require('identity' not in entry and target.stat().st_mtime_ns == entry['mtime_ns'],
+                'Current file timestamp differs from verified legacy receipt')
 
 
 def merge(root, rows, operations, separator=None):
@@ -560,7 +577,7 @@ def main():
             with lock.open('x', encoding='utf-8') as stream:
                 stream.write(str(os.getpid()))
             try:
-                result = apply_cleanup(data, read_csv)
+                result = apply_cleanup(data, read_csv, args.plan + '.finalizing.json')
             finally:
                 lock.unlink()
         elif args.command == 'index-plan':

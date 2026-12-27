@@ -49,6 +49,10 @@ class TransferTests(unittest.TestCase):
         dit.save_json(path, receipt)
         return receipt, path
 
+    def cleanup(self, preview):
+        state = self.records / (preview['transfer_plan']['id'] + '.finalizing.json')
+        return apply_cleanup(preview, dit.read_csv, state)
+
     def archive(self, plan, receipt, library, label, use_index=False):
         destinations = [{'source': item['path'], 'destination': str(library / 'archive' / item['relative'])}
                         for item in plan['files']]
@@ -66,7 +70,7 @@ class TransferTests(unittest.TestCase):
                 row.update(路径=name, 原名=Path(name).name, 来源='卡:' + name, 大小=str(item['size']),
                            SHA256=item['sha256'], 校验='SHA256', 状态='已归档')
                 changes.append({'before': None, 'after': row,
-                                'evidence': {'receipt': str(receipt), 'path': item['path']}})
+                                'evidence': {'receipt': str(proof_path), 'path': item['archive_path']}})
             dit.apply_plan(dit.make_plan(library, index_path, changes))
         return {'receipt': str(proof_path), 'index': str(index_path) if use_index else None}, proof['files']
 
@@ -174,7 +178,7 @@ class TransferTests(unittest.TestCase):
             spec, file = self.archive(plan, path, library, label, use_index=label == 'videos')
             stage_plan = build_cleanup(plan, receipt, [spec], dit.read_csv)
             self.assertTrue(stage.is_dir())
-            self.assertTrue(apply_cleanup(stage_plan, dit.read_csv)['stage_removed'])
+            self.assertTrue(self.cleanup(stage_plan)['stage_removed'])
             proofs.append(spec)
             finals.extend(file)
         with self.assertRaisesRegex(ValueError, 'Missing final archive proof'):
@@ -186,7 +190,7 @@ class TransferTests(unittest.TestCase):
             build_cleanup(first, prior, proofs, dit.read_csv)
         index.write_bytes(original_index)
         preview = build_cleanup(first, prior, proofs, dit.read_csv)
-        self.assertEqual(apply_cleanup(preview, dit.read_csv)['removed_files'], 2)
+        self.assertEqual(self.cleanup(preview)['removed_files'], 2)
         self.assertFalse(middle.exists())
         self.assertTrue(all(Path(item['archive_path']).exists() for item in finals))
         self.assertEqual({p: (self.card / p).read_bytes() for p in self.media}, self.media)
@@ -206,14 +210,14 @@ class TransferTests(unittest.TestCase):
         self.assertTrue(apple.is_file() and thumb.is_file())
         unknown = self.write(stage / relative.parent / 'unexpected.bin', b'preserve me')
         with self.assertRaisesRegex(ValueError, 'Unknown cleanup entry'):
-            apply_cleanup(scan, dit.read_csv)
+            self.cleanup(scan)
         self.assertTrue(unknown.is_file() and apple.is_file() and thumb.is_file())
         unknown.unlink()
         thumb.write_bytes(b'\xff\xd8\xffmodified')
         with self.assertRaisesRegex(ValueError, 'changed after cleanup preview'):
-            apply_cleanup(scan, dit.read_csv)
+            self.cleanup(scan)
         fresh = build_cleanup(plan, receipt, [spec], dit.read_csv)
-        self.assertEqual(apply_cleanup(fresh, dit.read_csv)['removed_files'], 2)
+        self.assertEqual(self.cleanup(fresh)['removed_files'], 2)
         self.assertFalse(stage.exists())
 
     def test_stage_ownership_and_final_identity_refuse_cleanup(self):
@@ -229,7 +233,7 @@ class TransferTests(unittest.TestCase):
         original = final.read_bytes()
         final.write_bytes(b'wrong')
         with self.assertRaisesRegex(ValueError, 'Archived file changed'):
-            apply_cleanup(preview, dit.read_csv)
+            self.cleanup(preview)
         self.assertTrue(stage.exists())
         final.write_bytes(original)
         (stage / MARKER).write_text('{}', encoding='utf-8')
@@ -255,7 +259,7 @@ class TransferTests(unittest.TestCase):
 
         with patch('dit_transfer.directory_identity', side_effect=remounted):
             with self.assertRaisesRegex(ValueError, 'mounted volume changed'):
-                apply_cleanup(preview, dit.read_csv)
+                self.cleanup(preview)
         self.assertTrue((stage / MARKER).is_file())
         link = stage / 'link'
         try:
@@ -265,8 +269,106 @@ class TransferTests(unittest.TestCase):
                 self.skipTest('Windows test account cannot create links')
             raise
         with self.assertRaisesRegex(ValueError, 'Link or reparse point'):
-            apply_cleanup(preview, dit.read_csv)
+            self.cleanup(preview)
         self.assertTrue(link.is_symlink())
+        self.assertEqual((self.card / self.photo).read_bytes(), self.media[self.photo])
+
+    def test_index_requires_final_archive_receipt_and_blocks_same_size_changed_bytes(self):
+        library = self.root / 'library'
+        library.mkdir()
+        plan, _ = self.plan(self.card, library / 'stage', [self.photo], 'direct')
+        self.copy(plan)
+        _, staged_receipt = self.receipt(plan, 'direct')
+        spec, files = self.archive(plan, staged_receipt, library, 'direct')
+        item = files[0]
+        final = Path(item['archive_path'])
+        index = self.write(library / 'index.csv', dit.csv_bytes([]))
+        row = dict.fromkeys(dit.FIELDS, '')
+        row.update(路径=final.relative_to(library).as_posix(), 原名=final.name, 来源='卡:sample.JPG',
+                   大小=str(item['size']), SHA256=item['sha256'], 校验='SHA256', 状态='已归档')
+        staged = {'before': None, 'after': row, 'evidence': {'receipt': str(staged_receipt), 'path': item['path']}}
+        with self.assertRaisesRegex(ValueError, 'relocation archive receipt'):
+            dit.make_plan(library, index, [staged])
+        verified = {'before': None, 'after': row, 'evidence': {'receipt': spec['receipt'], 'path': str(final)}}
+        published_plan = dit.make_plan(library, index, [verified])
+        before = final.stat()
+        final.write_bytes(b'x' * before.st_size)
+        os.utime(final, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual(final.stat().st_mtime_ns, before.st_mtime_ns)
+        with self.assertRaisesRegex(ValueError, 'Indexed file (identity|digest) differs'):
+            dit.apply_plan(published_plan)
+        untrusted_stamp = dit.read_json(spec['receipt'])
+        untrusted_stamp['files'][0]['usable_change_time'] = False
+        cautious = self.records / 'archive-without-change-time.json'
+        dit.save_json(cautious, untrusted_stamp)
+        verified['evidence']['receipt'] = str(cautious)
+        with self.assertRaisesRegex(ValueError, 'Indexed file digest differs'):
+            dit.make_plan(library, index, [verified])
+        self.assertEqual(index.read_bytes(), dit.csv_bytes([]))
+
+    def test_cleanup_can_resume_a_frozen_empty_root_after_rmdir_fails(self):
+        library = self.root / 'library'
+        library.mkdir()
+        stage = library / 'stage'
+        plan, _ = self.plan(self.card, stage, [self.photo], 'direct')
+        self.copy(plan)
+        receipt, path = self.receipt(plan, 'direct')
+        spec, _ = self.archive(plan, path, library, 'direct')
+        preview = build_cleanup(plan, receipt, [spec], dit.read_csv)
+        original = Path.rmdir
+
+        def refuse_final(path):
+            if path == stage:
+                raise PermissionError('simulated stage parent write permission loss')
+            return original(path)
+
+        with patch.object(Path, 'rmdir', refuse_final):
+            with self.assertRaisesRegex(PermissionError, 'parent write permission'):
+                self.cleanup(preview)
+        self.assertEqual(list(stage.iterdir()), [])
+        unrelated = self.write(stage / 'unexpected.bin', b'unapproved')
+        with self.assertRaisesRegex(ValueError, 'no longer the frozen empty root'):
+            self.cleanup(preview)
+        self.assertEqual(unrelated.read_bytes(), b'unapproved')
+        unrelated.unlink()
+        self.assertTrue(self.cleanup(preview)['stage_removed'])
+        self.assertFalse(stage.exists())
+        self.assertTrue(self.cleanup(preview)['stage_removed'])
+
+    def test_cleanup_refuses_missing_marker_without_any_frozen_finalization(self):
+        library = self.root / 'library'
+        library.mkdir()
+        stage = library / 'stage'
+        plan, _ = self.plan(self.card, stage, [self.photo], 'direct')
+        self.copy(plan)
+        receipt, path = self.receipt(plan, 'direct')
+        spec, _ = self.archive(plan, path, library, 'direct')
+        preview = build_cleanup(plan, receipt, [spec], dit.read_csv)
+        (stage / MARKER).unlink()
+        with self.assertRaisesRegex(ValueError, 'no frozen cleanup finalization'):
+            self.cleanup(preview)
+        self.assertTrue(stage.is_dir())
+
+    def test_invalid_output_and_incomplete_plan_write_leave_no_owned_artifacts(self):
+        stage = self.root / 'stage'
+        out, whitelist = self.records / 'plan.json', self.records / 'list.txt'
+        for bad_out, bad_list in [(self.root / 'missing' / 'plan.json', whitelist),
+                                  (out, self.root / 'missing' / 'list.txt')]:
+            with self.assertRaises(FileNotFoundError):
+                build_transfer(self.card, stage, [self.photo], bad_out, bad_list, 'rsync')
+            self.assertFalse(stage.exists() or out.exists() or whitelist.exists())
+        original_dump = json.dump
+
+        def partial_dump(data, stream, **kwargs):
+            if data.get('kind') == 'dit-transfer-plan':
+                stream.write('{')
+                raise OSError('simulated failure writing plan data')
+            return original_dump(data, stream, **kwargs)
+
+        with patch('dit_transfer.json.dump', side_effect=partial_dump):
+            with self.assertRaisesRegex(OSError, 'failure writing plan data'):
+                build_transfer(self.card, stage, [self.photo], out, whitelist, 'rsync')
+        self.assertFalse(stage.exists() or out.exists() or whitelist.exists())
         self.assertEqual((self.card / self.photo).read_bytes(), self.media[self.photo])
 
     @unittest.skipUnless(shutil.which('rsync'), 'rsync is unavailable')

@@ -1,4 +1,5 @@
 """Freeze an exact copy batch, check progress, and create readback receipts."""
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -9,8 +10,8 @@ import time
 import unicodedata
 from uuid import uuid4
 
-from dit_fs import (directory_identity, read_json, read_stable_sha256, record_digest,
-                    regular_identity, relative_parts, require, save_json)
+from dit_fs import (checked_lstat, directory_identity, read_json, read_stable_sha256, record_digest,
+                    regular_identity, relative_parts, require)
 
 
 MARKER = '.dit-stage.json'
@@ -92,6 +93,30 @@ def usable_change_time(stage):
                 after.st_ctime_ns != before.st_ctime_ns and after.st_ctime_ns % 1_000_000 != 0)
 
 
+def reserve_output(stack, path, created):
+    stream = stack.enter_context(path.open('x', encoding='utf-8', newline='\n'))
+    identity = os.fstat(stream.fileno())
+    created.append((path, identity.st_dev, identity.st_ino, False))
+    return stream
+
+
+def rollback_plan(created):
+    retained = []
+    for path, device, inode, is_directory in reversed(created):
+        try:
+            current = checked_lstat(path)
+            require(inode != 0 and (current.st_dev, current.st_ino) == (device, inode), 'Created path changed')
+            if is_directory:
+                path.rmdir()
+            else:
+                path.unlink()
+        except FileNotFoundError:
+            continue
+        except (ValueError, OSError):
+            retained.append(str(path))
+    return retained
+
+
 def build_transfer(source_root, target_root, approved, out, whitelist, list_format):
     source = Path(source_root).resolve(strict=True)
     original_target = Path(target_root)
@@ -104,6 +129,7 @@ def build_transfer(source_root, target_root, approved, out, whitelist, list_form
     out = outside_roots(out, source, target)
     whitelist = outside_roots(whitelist, source, target)
     require(out != whitelist and not out.exists() and not whitelist.exists(), 'Use two new task output paths')
+    output_parents = {path.parent: directory_identity(path.parent) for path in (out, whitelist)}
     names = approved_names(approved, source)
     source_id = directory_identity(source)
     parent_id = directory_identity(target_parent)
@@ -114,19 +140,36 @@ def build_transfer(source_root, target_root, approved, out, whitelist, list_form
         require(identity['device'] == source_id['device'], f'Source crosses a volume: {path}')
         files.append({'relative': name, 'source': str(path), 'path': str(target / name),
                       'size': identity['size'], 'source_identity': identity})
-    require(directory_identity(target_parent) == parent_id, 'Target parent changed during planning')
-    target.mkdir()  # Exclusively claim a new stage. Never adopt an existing directory.
-    target_id = directory_identity(target)
-    require(target_id['device'] == parent_id['device'], 'Stage is on a different volume than its parent')
-    plan = {'version': 1, 'kind': 'dit-transfer-plan', 'id': uuid4().hex, 'source_root': str(source),
-            'source_identity': source_id, 'target_root': str(target), 'target_identity': target_id,
-            'parent_identity': parent_id, 'usable_change_time': usable_change_time(target), 'files': files}
-    save_json(target / MARKER, ownership(plan))
-    with whitelist.open('x', encoding='utf-8', newline='\n') as stream:
-        for entry in files:
-            # rsync accepts relative lines and some versions treat leading '#' as a comment.
-            stream.write((f"./{entry['relative']}" if list_format == 'rsync' else entry['source']) + '\n')
-    save_json(out, plan)
+    created = []
+    try:
+        with ExitStack() as stack:
+            require(all(directory_identity(parent) == identity for parent, identity in output_parents.items()),
+                    'Task output parent changed during planning')
+            plan_stream = reserve_output(stack, out, created)
+            whitelist_stream = reserve_output(stack, whitelist, created)
+            require(directory_identity(target_parent) == parent_id, 'Target parent changed during planning')
+            target.mkdir()  # Exclusively claim a new stage. Never adopt an existing directory.
+            target_id = directory_identity(target)
+            created.append((target, target_id['device'], target_id['inode'], True))
+            require(target_id['device'] == parent_id['device'], 'Stage is on a different volume than its parent')
+            plan = {'version': 1, 'kind': 'dit-transfer-plan', 'id': uuid4().hex, 'source_root': str(source),
+                    'source_identity': source_id, 'target_root': str(target), 'target_identity': target_id,
+                    'parent_identity': parent_id, 'usable_change_time': usable_change_time(target), 'files': files}
+            marker = reserve_output(stack, target / MARKER, created)
+            json.dump(ownership(plan), marker, ensure_ascii=False)
+            marker.write('\n')
+            for entry in files:
+                # rsync accepts relative lines and some versions treat leading '#' as a comment.
+                whitelist_stream.write((f"./{entry['relative']}" if list_format == 'rsync' else entry['source']) + '\n')
+            marker.flush()
+            whitelist_stream.flush()
+            json.dump(plan, plan_stream, ensure_ascii=False, indent=2)
+            plan_stream.write('\n')
+    except BaseException as error:
+        retained = rollback_plan(created)
+        if retained:
+            raise OSError(f'{error}; unconfirmed or nonempty task paths retained: {", ".join(retained)}') from error
+        raise
     return {'planned_files': len(files), 'planned_bytes': sum(entry['size'] for entry in files)}
 
 
@@ -134,12 +177,17 @@ def ownership(plan):
     return {'id': plan['id'], 'plan_sha256': record_digest(plan)}
 
 
-def owned_stage(plan):
+def stage_root(plan):
     require(plan.get('kind') == 'dit-transfer-plan' and plan.get('version') == 1, 'Wrong transfer plan')
     root = Path(plan['target_root'])
-    require(root.is_absolute() and root.resolve(strict=True) == root and
-            directory_identity(root) == plan['target_identity'] and
+    require(root.is_absolute() and root.resolve() == root and
             directory_identity(root.parent) == plan['parent_identity'], 'Stage root or mounted volume changed')
+    return root
+
+
+def owned_stage(plan):
+    root = stage_root(plan)
+    require(directory_identity(root) == plan['target_identity'], 'Stage root or mounted volume changed')
     marker = root / MARKER
     marker_id = regular_identity(marker)
     require(marker_id['device'] == plan['target_identity']['device'] and marker_id['size'] <= 4096 and

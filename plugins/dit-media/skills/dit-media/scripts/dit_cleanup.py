@@ -1,4 +1,5 @@
 """Preview and remove only a DIT-owned staging tree after archival proof."""
+import json
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -6,7 +7,7 @@ import stat
 
 from dit_fs import (checked_lstat, directory_identity, read_json, read_stable_sha256, record_digest,
                     regular_identity, require, scoped_path, stat_identity)
-from dit_transfer import MARKER, SHA256, owned_stage, ownership, receipt_files
+from dit_transfer import MARKER, SHA256, outside_roots, owned_stage, ownership, receipt_files, stage_root
 
 
 THUMBNAIL = re.compile(r'SYNOPHOTO_THUMB_(?:XL|M|SM|RAW|L|S|XS)\.jpg')
@@ -185,11 +186,58 @@ def unlink_owned(path, identity, expected_parent):
         path.unlink()
 
 
-def apply_cleanup(cleanup, read_csv):
+def finalization_state(cleanup, root):
+    return {'kind': 'dit-cleanup-finalizing', 'version': 1, 'cleanup_sha256': record_digest(cleanup),
+            'stage': str(root), 'root_identity': cleanup['transfer_plan']['target_identity']}
+
+
+def validate_finalization(path, expected):
+    identity = regular_identity(path)
+    require(identity['size'] <= 4096 and read_json(path) == expected and regular_identity(path) == identity,
+            'Cleanup finalization does not match this preview and stage')
+
+
+def freeze_finalization(path, expected):
+    try:
+        stream = path.open('x', encoding='utf-8', newline='\n')
+    except FileExistsError:
+        validate_finalization(path, expected)
+        return
+    with stream:
+        opened = os.fstat(stream.fileno())
+        try:
+            json.dump(expected, stream, ensure_ascii=False)
+            stream.write('\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        except BaseException:
+            identity = regular_identity(path)
+            if (identity['device'], identity['inode']) == (opened.st_dev, opened.st_ino):
+                stream.close()
+                path.unlink()
+            raise
+
+
+def apply_cleanup(cleanup, read_csv, recovery_path):
     require(cleanup.get('kind') == 'dit-cleanup-plan' and cleanup.get('version') == 1, 'Wrong cleanup plan')
     plan = cleanup['transfer_plan']
-    root = owned_stage(plan)
+    root = stage_root(plan)
+    recovery_path = outside_roots(recovery_path, Path(plan['source_root']), root)
     files = stage_receipt(plan, cleanup['receipt'])
+    finalization = finalization_state(cleanup, root)
+    marker = root / MARKER
+    if not marker.exists() and not marker.is_symlink():
+        require(recovery_path.exists(), 'Stage marker missing with no frozen cleanup finalization')
+        validate_finalization(recovery_path, finalization)
+        if root.exists() or root.is_symlink():
+            require(directory_identity(root) == plan['target_identity'] and not any(root.iterdir()),
+                    'Markerless stage is no longer the frozen empty root')
+            require(archive_proof(root, plan, files, cleanup['archives'], read_csv, verify_content=True) ==
+                    cleanup['archive_digests'], 'Final archive evidence changed since preview')
+            root.rmdir()
+        require(not root.exists() and not root.is_symlink(), 'Stage still exists after finalization')
+        return {'removed_files': 0, 'removed_bytes': 0, 'stage_removed': True}
+    require(owned_stage(plan) == root, 'Stage changed before cleanup')
     found = inventory(root, files)
     expected = cleanup['entries']
     require(all(expected.get(path) == item for path, item in found.items()), 'Stage content changed after cleanup preview')
@@ -214,7 +262,8 @@ def apply_cleanup(cleanup, read_csv):
         directory.rmdir()
     require(owned_stage(plan) == root and {item.name for item in root.iterdir()} == {MARKER},
             'Stage contains unknown entries after cleanup')
-    unlink_owned(root / MARKER, found[MARKER]['identity'], plan['target_identity'])
+    freeze_finalization(recovery_path, finalization)
+    unlink_owned(marker, found[MARKER]['identity'], plan['target_identity'])
     root.rmdir()
     require(not root.exists() and not root.is_symlink(), 'Stage still exists after cleanup')
     return {'removed_files': removed, 'removed_bytes': released, 'stage_removed': True}
