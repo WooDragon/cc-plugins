@@ -132,12 +132,14 @@ def archive_root(data):
     return root
 
 
-def check_archived_file(root, dest, item, verify_content):
+def check_archived_file(root, dest, item, verify_content, *, advance=None):
+    if advance:
+        advance(0)
     scoped_path(root, dest.relative_to(root).as_posix())
     identity = item['archive_identity']
     require(regular_identity(dest) == identity, f'Archived file changed: {dest}')
     if verify_content and (os.name == 'nt' or not item.get('usable_change_time')):
-        require(read_stable_sha256(dest, identity) == item['sha256'], f'Archived file digest changed: {dest}')
+        require(read_stable_sha256(dest, identity, advance) == item['sha256'], f'Archived file digest changed: {dest}')
 
 
 def archive_proof(stage, plan, files, archives, read_csv, verify_content=False):

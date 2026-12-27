@@ -49,7 +49,7 @@ def archive_mount(root, device, mounts):
     return {'point': str(point), 'source': source}
 
 
-def archive_proofs(card, entries, specs, read_csv, verify_content=False):
+def archive_proofs(card, entries, specs, read_csv, verify_content=False, *, advance=None):
     """Check only approved non-waived originals, without opening any staging media."""
     if not entries:
         return {}
@@ -100,7 +100,7 @@ def archive_proofs(card, entries, specs, read_csv, verify_content=False):
                 item = {**item, 'archive_identity': identity, 'usable_change_time': False}
             if check_video_extension(dest, origin, item['source'], item['path']):
                 videos.add(dest)
-            check_archived_file(root, dest, item, verify_content)
+            check_archived_file(root, dest, item, verify_content, advance=advance)
             archived_paths.add(dest)
             destinations[dest.relative_to(root).as_posix()] = name
             found[name] = {'path': str(dest), 'root': str(root), 'sha256': item['sha256'], 'receipt': str(proof_path),

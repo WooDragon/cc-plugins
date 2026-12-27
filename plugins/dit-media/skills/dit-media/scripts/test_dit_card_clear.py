@@ -1,3 +1,4 @@
+from concurrent.futures import CancelledError
 import json
 import os
 from pathlib import Path
@@ -8,13 +9,14 @@ import struct
 import subprocess
 import sys
 import tempfile
+from threading import Barrier, Event
 import unittest
 from unittest.mock import patch
 
 import dit_tools as dit
 from dit_card_clear import apply_card_clear, build_card_clear, card_clear_status, clear_summary, inspect_card
 from dit_card_volume import mac_sd
-from dit_fs import directory_identity, record_digest, save_json
+from dit_fs import directory_identity, read_stable_sha256, record_digest, regular_identity, save_json
 from dit_transfer import build_transfer, verify_transfer
 from test_photo_selection import XMP_START
 
@@ -80,6 +82,66 @@ class CardClearTests(unittest.TestCase):
         self.assertEqual(set(dit.snapshot(self.card)['files']), set(additional + [
             'DCIM/unmarked.NEF', 'PRIVATE/kept.MP4', 'DCIM/orphan.xmp', 'DCIM/._unmarked.NEF']))
         self.assertTrue((self.card / 'DCIM').is_dir())
+
+    def test_nfs_apply_overlaps_readback_and_preserves_original_on_either_failure(self):
+        name = 'PRIVATE/clip.MP4'
+        source = self.write(name)
+        archive = self.root / 'archive'
+        archive.mkdir()
+        target = archive / 'clip.MP4'
+        target.write_bytes(source.read_bytes())
+        identity = regular_identity(target)
+        proofs = {name: {'path': str(target), 'root': str(archive), 'identity': identity,
+                         'sha256': read_stable_sha256(target, identity),
+                         'rebound_nfs_mount': {'point': str(archive), 'source': 'fixture:/archive'}}}
+        receipt_spec = self.root / 'archive-spec.json'
+        save_json(receipt_spec, [])
+        with patch('dit_card_clear.archive_proofs', return_value=proofs):
+            plan = self.preview([name], str(receipt_spec))
+
+        for failure in ('card', 'archive', None):
+            with self.subTest(failure=failure):
+                overlap = Barrier(2, timeout=5)
+                stopped = Event()
+                peer_cancelled = Event()
+
+                def digest(path, expected, advance):
+                    try:
+                        return read_stable_sha256(path, expected, advance)
+                    except CancelledError:
+                        peer_cancelled.set()
+                        raise
+
+                def read_card(path, expected, advance=None):
+                    overlap.wait()
+                    if failure == 'card':
+                        raise ValueError('card readback failed')
+                    if failure == 'archive':
+                        self.assertTrue(stopped.wait(5))
+                    return digest(path, expected, advance)
+
+                def verify_archive(*_, verify_content=False, advance=None):
+                    if verify_content:
+                        overlap.wait()
+                        if failure == 'archive':
+                            raise ValueError('archive readback failed')
+                        if failure == 'card':
+                            self.assertTrue(stopped.wait(5))
+                        self.assertEqual(digest(target, identity, advance), proofs[name]['sha256'])
+                    return proofs
+
+                with patch('dit_card_clear.Event', return_value=stopped), \
+                        patch('dit_card_clear.read_stable_sha256', side_effect=read_card), \
+                        patch('dit_card_clear.archive_proofs', side_effect=verify_archive):
+                    if failure is None:
+                        self.assertEqual(self.apply(plan)['absent'], [name])
+                    else:
+                        with self.assertRaisesRegex(ValueError, f'{failure} readback failed'):
+                            self.apply(plan)
+                        self.assertTrue(peer_cancelled.is_set())
+                        self.assertTrue(source.is_file())
+                        self.assertFalse(self.report.exists())
+                self.assertTrue(target.is_file())
 
     def test_diagnostic_recognizes_empty_card_without_a_plan(self):
         names = self.rejected()

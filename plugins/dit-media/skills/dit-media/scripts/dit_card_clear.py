@@ -1,9 +1,11 @@
 """Preview explicitly scoped original-card deletion and recheck it before unlinking."""
 from collections import defaultdict
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 import json
 import os
 from pathlib import Path, PurePosixPath
 import sys
+from threading import Event
 import unicodedata
 
 from dit_card_archive import archive_proofs
@@ -309,6 +311,54 @@ def card_clear_status(plan, snapshot):
             'passive_appledouble_absent': sorted(expected_hidden - files.keys())}
 
 
+def verify_clear_contents(root, plan, flags, archived, read_csv):
+    proofs = plan['archive_proofs']
+
+    def verify_card(advance=None):
+        for name, item in plan['entries'].items():
+            expected = item.get('source_sha256') if item['basis'] == 'rejected' else proofs[name]['sha256']
+            if advance:
+                advance(0)
+            actual = flags[name] if name in flags else read_stable_sha256(root / name, item['identity'], advance)
+            require(expected and actual == expected,
+                    f'Card file content changed since preview or archival: {name}')
+
+    def verify_archive(advance=None):
+        require(archive_proofs(root, archived, plan['archives'], read_csv, verify_content=True, advance=advance) == proofs,
+                'Final archive evidence changed since preview')
+
+    if not any('rebound_nfs_mount' in item for item in proofs.values()):
+        verify_card()
+        verify_archive()
+        return
+
+    # The rebound archive requires full readback on a volume separate from the card.
+    stopped = Event()
+
+    def advance(_):
+        if stopped.is_set():
+            raise CancelledError()
+
+    def read_card():
+        try:
+            verify_card(advance)
+        except BaseException:
+            stopped.set()
+            raise
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        card = executor.submit(read_card)
+        try:
+            verify_archive(advance)
+        except CancelledError:
+            card.result()  # Surface the card error that stopped archive readback.
+            raise
+        except BaseException:
+            stopped.set()
+            raise
+        card.result()
+
+
 def apply_card_clear(plan, confirmation, report, snapshot, read_csv, *, plan_path=None):
     terminal = card_clear_terminal()
     require(confirmation == record_digest(plan), 'Confirmation must match the reviewed card clear plan SHA-256')
@@ -340,13 +390,7 @@ def apply_card_clear(plan, confirmation, report, snapshot, read_csv, *, plan_pat
                 'The card clear plan changed during confirmation; review and confirm a fresh plan')
         require(checked_card_root(plan) == root and snapshot(root, same_volume=True) == baseline,
                 'Card files or mount changed during confirmation')
-        for name, item in plan['entries'].items():
-            expected = item.get('source_sha256') if item['basis'] == 'rejected' else proofs[name]['sha256']
-            actual = flags[name] if name in flags else read_stable_sha256(root / name, item['identity'])
-            require(expected and actual == expected,
-                    f'Card file content changed since preview or archival: {name}')
-        require(archive_proofs(root, archived, plan['archives'], read_csv, verify_content=True) == proofs,
-                'Final archive evidence changed since preview')
+        verify_clear_contents(root, plan, flags, archived, read_csv)
         require(checked_card_root(plan) == root and snapshot(root, same_volume=True) == baseline and
                 source_evidence(root, baseline['files'], selection) == plan['flag_evidence'] and
                 rejection_databases(handle, device, entries, baseline['files']) == plan['rejection_databases'],
