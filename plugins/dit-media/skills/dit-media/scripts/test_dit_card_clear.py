@@ -1,3 +1,4 @@
+from concurrent.futures import CancelledError
 import json
 import os
 from pathlib import Path
@@ -8,15 +9,16 @@ import struct
 import subprocess
 import sys
 import tempfile
+from threading import Barrier, Event
 import unittest
 from unittest.mock import patch
 
 import dit_tools as dit
 from dit_card_clear import apply_card_clear, build_card_clear, card_clear_status, clear_summary, inspect_card
 from dit_card_volume import mac_sd
-from dit_fs import directory_identity, record_digest, save_json
+from dit_fs import directory_identity, read_stable_sha256, record_digest, regular_identity, save_json
 from dit_transfer import build_transfer, verify_transfer
-from test_photo_selection import XMP_START
+from test_photo_selection import PHOTOMATE_DECLARATION, PHOTOMATE_STRUCTURE, XMP_START
 
 
 @unittest.skipUnless(os.name == 'posix', 'The descriptor-based execution requires POSIX')
@@ -80,6 +82,66 @@ class CardClearTests(unittest.TestCase):
         self.assertEqual(set(dit.snapshot(self.card)['files']), set(additional + [
             'DCIM/unmarked.NEF', 'PRIVATE/kept.MP4', 'DCIM/orphan.xmp', 'DCIM/._unmarked.NEF']))
         self.assertTrue((self.card / 'DCIM').is_dir())
+
+    def test_nfs_apply_overlaps_readback_and_preserves_original_on_either_failure(self):
+        name = 'PRIVATE/clip.MP4'
+        source = self.write(name)
+        archive = self.root / 'archive'
+        archive.mkdir()
+        target = archive / 'clip.MP4'
+        target.write_bytes(source.read_bytes())
+        identity = regular_identity(target)
+        proofs = {name: {'path': str(target), 'root': str(archive), 'identity': identity,
+                         'sha256': read_stable_sha256(target, identity),
+                         'rebound_nfs_mount': {'point': str(archive), 'source': 'fixture:/archive'}}}
+        receipt_spec = self.root / 'archive-spec.json'
+        save_json(receipt_spec, [])
+        with patch('dit_card_clear.archive_proofs', return_value=proofs):
+            plan = self.preview([name], str(receipt_spec))
+
+        for failure in ('card', 'archive', None):
+            with self.subTest(failure=failure):
+                overlap = Barrier(2, timeout=5)
+                stopped = Event()
+                peer_cancelled = Event()
+
+                def digest(path, expected, advance):
+                    try:
+                        return read_stable_sha256(path, expected, advance)
+                    except CancelledError:
+                        peer_cancelled.set()
+                        raise
+
+                def read_card(path, expected, advance=None):
+                    overlap.wait()
+                    if failure == 'card':
+                        raise ValueError('card readback failed')
+                    if failure == 'archive':
+                        self.assertTrue(stopped.wait(5))
+                    return digest(path, expected, advance)
+
+                def verify_archive(*_, verify_content=False, advance=None):
+                    if verify_content:
+                        overlap.wait()
+                        if failure == 'archive':
+                            raise ValueError('archive readback failed')
+                        if failure == 'card':
+                            self.assertTrue(stopped.wait(5))
+                        self.assertEqual(digest(target, identity, advance), proofs[name]['sha256'])
+                    return proofs
+
+                with patch('dit_card_clear.Event', return_value=stopped), \
+                        patch('dit_card_clear.read_stable_sha256', side_effect=read_card), \
+                        patch('dit_card_clear.archive_proofs', side_effect=verify_archive):
+                    if failure is None:
+                        self.assertEqual(self.apply(plan)['absent'], [name])
+                    else:
+                        with self.assertRaisesRegex(ValueError, f'{failure} readback failed'):
+                            self.apply(plan)
+                        self.assertTrue(peer_cancelled.is_set())
+                        self.assertTrue(source.is_file())
+                        self.assertFalse(self.report.exists())
+                self.assertTrue(target.is_file())
 
     def test_diagnostic_recognizes_empty_card_without_a_plan(self):
         names = self.rejected()
@@ -169,6 +231,27 @@ class CardClearTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Photo and video share the rejected group name'):
             self.preview()
         self.assertTrue(all((self.card / name).exists() for name in names))
+
+    def test_casefold_collision_cannot_use_repaired_xmp_to_waive_archive(self):
+        photo = 'DCIM/Straße.JPG'
+        sidecar = 'DCIM/STRASSE.xmp'
+        self.write(photo)
+        xmp = self.write(sidecar, (XMP_START + '<r:Description dm:pick="-1">' + PHOTOMATE_STRUCTURE +
+                                   '</r:Description>' + PHOTOMATE_DECLARATION + '</r:RDF>').encode())
+        with self.assertRaisesRegex(ValueError, 'Resolve current XMP'):
+            self.preview()
+
+        old_selection = {'issues': [], 'groups': [{'group': 'DCIM/Straße', 'flag': 'rejected',
+                                                    'files': [photo, sidecar]}]}
+        with patch('dit_card_clear.plan_photo_selection', return_value=old_selection):
+            old_plan = self.preview()
+        with self.assertRaisesRegex(ValueError, 'Resolve current XMP'):
+            self.apply(old_plan)
+        self.assertTrue((self.card / photo).is_file() and xmp.is_file())
+        self.assertFalse(self.report.exists())
+
+        xmp.rename(self.card / 'DCIM/Straße.XMP')
+        self.assertEqual(clear_summary(self.preview())['without_backup_check'], 2)
 
     def test_lightroom_flag_changed_during_prior_group_leaves_entire_next_group(self):
         first, second = self.rejected(), self.rejected('DCIM/b')
@@ -311,6 +394,32 @@ class CardClearTests(unittest.TestCase):
 
 
 class VolumeTests(unittest.TestCase):
+    def test_macos_native_sd_partition_requires_matching_physical_parent_when_unspecified(self):
+        root = Path('/Volumes/Synthetic Card')
+        partition = {'MountPoint': str(root), 'BusProtocol': 'Secure Digital', 'WholeDisk': False,
+                     'RemovableMedia': True, 'VolumeUUID': 'fixture-volume',
+                     'DeviceNode': '/dev/disk42s1', 'ParentWholeDisk': 'disk42'}
+        parent = {'DeviceIdentifier': 'disk42', 'BusProtocol': 'Secure Digital', 'WholeDisk': True,
+                  'VirtualOrPhysical': 'Physical', 'RemovableMedia': True}
+        with patch('dit_card_volume.mac_plist', side_effect=[partition, parent]) as diskutil:
+            self.assertEqual(mac_sd(root), {'device_node': '/dev/disk42s1', 'volume_uuid': 'fixture-volume',
+                                           'reader': 'native SD'})
+            diskutil.assert_called_with(['/usr/sbin/diskutil', 'info', '-plist', 'disk42'])
+
+        for change in ({'VirtualOrPhysical': 'Virtual'}, {'ParentWholeDisk': 'disk9'},
+                       {'DeviceNode': '/dev/disk42'}, {'WholeDisk': True}):
+            with self.subTest(partition=change), patch('dit_card_volume.mac_plist',
+                                                        return_value={**partition, **change}) as diskutil:
+                with self.assertRaises(ValueError):
+                    mac_sd(root)
+                diskutil.assert_called_once()
+        for change in ({'VirtualOrPhysical': 'Virtual'}, {'DeviceIdentifier': 'disk9'}, {'WholeDisk': False},
+                       {'BusProtocol': 'USB'}, {'RemovableMedia': False}):
+            with self.subTest(parent=change), patch('dit_card_volume.mac_plist',
+                                                     side_effect=[partition, {**parent, **change}]):
+                with self.assertRaises(ValueError):
+                    mac_sd(root)
+
     def test_macos_rejects_generic_usb_disk_image_and_unverified_card(self):
         root = Path('/Volumes/Synthetic Card')
         record = {'MountPoint': str(root), 'BusProtocol': 'Secure Digital', 'VirtualOrPhysical': 'Physical',

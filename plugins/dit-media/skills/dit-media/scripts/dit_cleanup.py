@@ -118,21 +118,28 @@ def check_index(root, path, items, videos, separator, read_csv):
     return video_companions
 
 
-def archive_root(data):
+def checked_archive_root(data):
     require(data.get('kind') == 'dit-archive-receipt' and data.get('version') == ARCHIVE_RECEIPT_VERSION,
             'Archive receipt predates the staging boundary; regenerate its evidence')
     root = Path(data['root'])
-    require(root.is_absolute() and root.resolve(strict=True) == root and
-            directory_identity(root) == data['root_identity'], 'Archive root or volume changed')
+    require(root.is_absolute() and root.resolve(strict=True) == root, 'Archive root or volume changed')
+    return root, directory_identity(root)
+
+
+def archive_root(data):
+    root, identity = checked_archive_root(data)
+    require(identity == data['root_identity'], 'Archive root or volume changed')
     return root
 
 
-def check_archived_file(root, dest, item, verify_content):
+def check_archived_file(root, dest, item, verify_content, *, advance=None):
+    if advance:
+        advance(0)
     scoped_path(root, dest.relative_to(root).as_posix())
     identity = item['archive_identity']
     require(regular_identity(dest) == identity, f'Archived file changed: {dest}')
     if verify_content and (os.name == 'nt' or not item.get('usable_change_time')):
-        require(read_stable_sha256(dest, identity) == item['sha256'], f'Archived file digest changed: {dest}')
+        require(read_stable_sha256(dest, identity, advance) == item['sha256'], f'Archived file digest changed: {dest}')
 
 
 def archive_proof(stage, plan, files, archives, read_csv, verify_content=False):
