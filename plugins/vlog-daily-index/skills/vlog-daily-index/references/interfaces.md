@@ -17,6 +17,7 @@ vlog_daily_index.py init --source SOURCE --state LOCAL_STATE --temp LOCAL_TEMP -
 vlog_daily_index.py attach-itinerary --state LOCAL_STATE --itinerary ITINERARY_JSON --map-evidence MAP_CACHE_JSON
 vlog_daily_index.py hardware --state LOCAL_STATE --source-id SOURCE_ID
 vlog_daily_index.py prepare --state LOCAL_STATE
+vlog_daily_index.py asr-json-sample --state LOCAL_STATE --source-id CAMERA_ID
 vlog_daily_index.py audio --state LOCAL_STATE --discover --chunks 1 --source-id CAMERA_ID
 vlog_daily_index.py audio --state LOCAL_STATE --acknowledge VERIFIED_TERMINAL_EVIDENCE
 vlog_daily_index.py audio --state LOCAL_STATE --protocol VERIFIED_PROTOCOL_JSON
@@ -53,7 +54,9 @@ vlog_daily_index.py continue-day --state LOCAL_STATE --gps GPS_JSON
 
 常规有声模式的 ASR 协议JSON终止条件必须来自真实完整响应：可以是`terminal_field/terminal_value`或明确的`final_event`，`text_field`必须存在于终止负载，`precision`为`chunk`或验证过的服务片段精度。支持`text/event-stream`（httpx-sse）和`application/x-ndjson`（HTTPX逐行+标准JSON解码）；完整响应不以EOF单独判成功。发现样本保存流事件与终止证据。配置错误不重试；未知状态全局gate持久阻断。显式恢复必须有旧任务已结束/服务恢复证据。全静音模式不创建或解释此协议。
 
-已实测一种非diarize协议：`terminal_field=is_final`、`terminal_value=true`、`text_field=text`、`text_mode=deltas_before_final`、`precision=chunk`。末条text为空但is_final=true，全文来自此前增量，完整读至结束再提交；增量start/end未表现为可靠音频词时码。普通运行用`asr-json-sample`、`audio --discover`及核实后的`adopt-json-sample --protocol FILE --reason EVIDENCE`，不临时写客户端脚本；成功缓存复用，不重新转整片。
+`asr-json-sample`显式发送`stream=false`，按来源身份和片段保存本地WAV。它读取完整HTTP 200响应，支持单对象`application/json`，以及恰好一行完整结果对象的`application/x-ndjson`或`application/ndjson`。非流式NDJSON须提供`text`、`segments`、`language`、`generation_tokens`及`total_time`；流式增量、流式终止记录或多条对象均不能作为完整结果。`stream=true`仍按验证过的流式协议从首条记录读到明确终止和EOF。
+
+已实测一种非diarize流式协议：`terminal_field=is_final`、`terminal_value=true`、`text_field=text`、`text_mode=deltas_before_final`、`precision=chunk`。末条text为空但is_final=true，全文来自此前增量，完整读至结束再提交；增量start/end未表现为可靠音频词时码。核实终止后用`adopt-json-sample --protocol FILE --reason EVIDENCE`导入成功缓存。此前误将完整非流式NDJSON交给流式解析器的旧运行，按[恢复](recovery.md#复用曾被旧解析器拒绝的非流式样本)处理。
 
 视觉包：`package_id`、`source`、`core_frame_ids`、`frames`（含必要边界上下文）、`transcripts`、`gps`、`interval`、`result_schema`、`result_path`。新模式另有`visual_package_mode/transcript_policy`且transcripts为空；完整独立ASR仍交语义Agent。帧ID和时间不可改写；所有图片实际读取后回传，GPS只允许引用提供的记录。
 

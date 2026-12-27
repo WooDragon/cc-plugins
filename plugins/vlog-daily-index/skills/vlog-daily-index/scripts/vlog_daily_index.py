@@ -1,6 +1,6 @@
 """Small explicit CLI; the host session (ROOT) owns vision Agent dispatch, not this program."""
 from __future__ import annotations
-import argparse, datetime as dt, json, os, platform, sys, time
+import argparse, datetime as dt, hashlib, json, math, os, platform, sys, time
 from pathlib import Path
 deps=os.environ.get('VLOG_INDEX_DEPS')
 if deps: sys.path.insert(0,str(Path(deps)))
@@ -426,7 +426,7 @@ def _continue_day_parallel(args):
             ctx={'source':source,'plan':plan,'entry':entry,'audio_blocks':blocks,'waiting':[],'media_remaining':0,'finished':False,'chunk_keys':set()}; contexts.append(ctx)
             if not plan['chunks']: entry.update(status=plan['status'],requests=0)
             for chunk in plan['chunks']:
-                key=digest({'source':source['id'],'chunk':chunk,'model':m['config']['asr_model'],'protocol':protocol,'audio':{'sample_rate':16000,'channels':1,'pcm':'s16le','version':1}}); ctx['chunk_keys'].add(key)
+                key=asr.chunk_key(source['id'],chunk,m['config']['asr_model'],protocol); ctx['chunk_keys'].add(key)
                 cache=state.get(key)
                 if cache and cache['status']=='success':
                     if not any(s['id']==key for s in entry['segments']): entry['segments'].append(cache['payload'])
@@ -560,7 +560,7 @@ def _continue_day_serial(args):
                 audio_blocks[:]=[b for b in audio_blocks if media.valid_audio(b['path'],b['end']-b['start'])]
                 if not plan['chunks']: entry.update(status=plan['status'],requests=0)
                 for chunk in plan['chunks']:
-                    key=digest({'source':source['id'],'chunk':chunk,'model':m['config']['asr_model'],'protocol':protocol,'audio':{'sample_rate':16000,'channels':1,'pcm':'s16le','version':1}})
+                    key=asr.chunk_key(source['id'],chunk,m['config']['asr_model'],protocol)
                     cached=state.get(key)
                     if cached and cached['status']=='success':
                         if not any(s['id']==key for s in entry['segments']): entry['segments'].append(cached['payload'])
@@ -702,7 +702,7 @@ def audio(args):
             plan=asr.audio_plan(source); entry=m['transcription'].setdefault(source['id'],{'status':plan['status'],'precision':'chunk','segments':[]})
             if not plan['chunks']: entry['status']=plan['status']; save(m); continue
             for chunk in plan['chunks']:
-                key=digest({'source':source['id'],'chunk':chunk,'model':m['config']['asr_model'],'protocol':protocol,'audio':{'sample_rate':16000,'channels':1,'pcm':'s16le','version':1}})
+                key=asr.chunk_key(source['id'],chunk,m['config']['asr_model'],protocol)
                 cached=state.get(key)
                 if cached and cached['status']=='success':
                     if not any(s['id']==key for s in entry['segments']): entry['segments'].append(cached['payload'])
@@ -989,27 +989,117 @@ def asr_json_sample(args):
     if m['config'].get('asr_disabled'): raise ValueError('asr-json-sample is unavailable for a --no-asr run')
     source=next((s for s in selected_sources(m,args) if asr.audio_plan(s)['chunks']),None)
     if source is None: raise ValueError('Choose a readable confirmed camera with audio')
-    chunk=asr.audio_plan(source)['chunks'][0]; directory=Path(m['temp_dir'])/'asr-verification'; directory.mkdir(parents=True,exist_ok=True)
+    chunk=asr.audio_plan(source)['chunks'][0]
     previous=m.get('asr_json_sample',{})
-    if previous.get('complete') and previous.get('source_id')==source['id'] and previous.get('model')==m['config']['asr_model'] and previous.get('chunk')==chunk and previous.get('service')==m['config']['asr_service']:
+    previous_service=previous.get('recovery_evidence',{}).get('configured_service',previous.get('service'))
+    if previous.get('complete') and previous.get('source_id')==source['id'] and previous.get('model')==m['config']['asr_model'] and previous.get('chunk')==chunk and previous_service==m['config']['asr_service']:
         return {'reused':True,'raw_output':str(Path(m['state_dir'])/'asr-json-sample.json'),'wav':previous['wav'],'source_id':source['id'],'complete':True,'asr_requests':0}
-    wav=directory/'sample.wav'; raw=Path(m['state_dir'])/'asr-json-sample.json'
+    wav=Path(m['temp_dir'])/'asr-verification'/source['id']/(digest(chunk)+'.wav')
+    wav.parent.mkdir(parents=True,exist_ok=True)
+    raw=Path(m['state_dir'])/'asr-json-sample.json'
     if not media.valid_audio(wav,chunk['end']-chunk['start']): media.extract_audio(m['config']['ffmpeg'],source,chunk['start'],chunk['end'],wav)
-    m['temporary_artifacts'].append(str(wav)); save(m)
+    if str(wav) not in m['temporary_artifacts']: m['temporary_artifacts'].append(str(wav))
+    save(m)
     client=asr.ASRClient(m['config']['asr_service'],model=m['config']['asr_model']); client.preflight()
     result=client.transcribe(wav,raw,stream=False)
     m['asr_json_sample']={'source_id':source['id'],'chunk':chunk,'model':m['config']['asr_model'],'service':m['config']['asr_service'],'result':result,'wav':str(wav),'complete':True}; save(m)
     return {'raw_output':str(raw),'wav':str(wav),'source_id':source['id'],'complete':True,'adopt_after_stream_verification':True}
 
+def recover_json_sample(m, args, protocol, state):
+    """Recover a legacy parser rejection only with independent saved stream evidence."""
+    if m['config'].get('asr_disabled') or len(args.source_id or []) != 1:
+        raise ValueError('Recovery requires exactly one confirmed source ID in an ASR run')
+    source = next((s for s in selected_sources(m,args) if s['id'] == args.source_id[0]), None)
+    chunks = asr.audio_plan(source)['chunks'] if source else []
+    if not chunks:
+        raise ValueError('Recovery requires a readable confirmed camera with audio')
+    source_id, chunk = source['id'], chunks[0]
+    model = m['config']['asr_model']
+    raw_path = Path(m['state_dir'])/'asr-json-sample.json'
+    raw_bytes = raw_path.read_bytes()
+    raw_hash = hashlib.sha256(raw_bytes).hexdigest()
+    if raw_hash != args.recover_raw_sha256.lower():
+        raise ValueError('Saved non-stream response does not match the recorded SHA-256')
+    raw = json.loads(raw_bytes)
+    if (not isinstance(raw, dict) or raw.get('complete') is not False
+            or raw.get('error') != asr.MISSING_STREAM_FINAL):
+        raise ValueError('Saved non-stream response does not have the legacy parser failure')
+    # The old handler dropped Content-Type in its failure snapshot. Its recorded
+    # message envelope and exact missing-final error identify the NDJSON route.
+    result = asr.nonstream_result(raw.get('events'), 'application/x-ndjson')
+
+    discovery_key = asr.chunk_key(source_id, chunk, model, None)
+    discovery = state.get(discovery_key)
+    if not discovery or discovery['status'] != 'protocol_pending':
+        raise ValueError('No saved stream discovery for this source, model and first chunk')
+    temp = Path(m['temp_dir'])
+    stream_wav = temp/'audio'/source_id/(discovery_key+'.wav')
+    stream_raw = stream_wav.with_suffix('.stream.json')
+    sample_wav = temp/'asr-verification'/'sample.wav'
+    registered = set(m['temporary_artifacts'])
+    if not {str(stream_wav), str(stream_raw), str(sample_wav)} <= registered:
+        raise ValueError('Recovery requires the registered uploads and stream response for this run')
+    sample_time, raw_time, upload_time, stream_time = (
+        path.stat().st_mtime_ns for path in (sample_wav, raw_path, stream_wav, stream_raw)
+    )
+    if not sample_time <= raw_time <= upload_time <= stream_time:
+        raise ValueError('Saved WAVs and responses do not follow the original request order')
+    audio_hash = store.file_hash(sample_wav)
+    if audio_hash != store.file_hash(stream_wav):
+        raise ValueError('Saved non-stream and stream uploads do not match')
+
+    payload = discovery['payload']
+    stream_bytes = stream_raw.read_bytes()
+    stream = json.loads(stream_bytes)
+    if (payload.get('discovery') is not True or payload.get('raw_output') != str(stream_raw)
+            or not isinstance(stream, dict) or stream.get('complete') is not False
+            or type(stream.get('seconds')) not in (int,float) or not math.isfinite(stream['seconds'])
+            or stream['seconds'] < 0 or stream.get('events') != payload.get('events')
+            or stream.get('content_type') != payload.get('content_type')
+            or stream.get('content_type') not in ('text/event-stream', *asr.NDJSON_TYPES)):
+        raise ValueError('Saved stream response does not match the discovery recorded after EOF')
+    verified = asr.parse_events(stream['events'], protocol)
+    if not result['text'].strip() or result['text'] != verified['text']:
+        raise ValueError('Non-stream text must match the complete verified stream transcript')
+    proof = {'raw_sha256':raw_hash, 'stream_sha256':hashlib.sha256(stream_bytes).hexdigest(),
+             'audio_sha256':audio_hash, 'discovery_key':discovery_key, 'protocol_sha256':digest(protocol),
+             'configured_service':m['config']['asr_service']}
+    return {'source_id':source_id,'chunk':chunk,'model':model,'result':result,
+            'wav':str(sample_wav),'complete':True,'recovery_evidence':proof}
+
 def adopt_json_sample(args):
     m=load(args); sample=m.get('asr_json_sample'); protocol=read(args.protocol)
-    if not sample or not sample.get('complete') or not args.reason.strip(): raise ValueError('Adoption requires completed JSON sample and explicit verified stream-protocol evidence')
-    key=digest({'source':sample['source_id'],'chunk':sample['chunk'],'model':sample['model'],'protocol':protocol,'audio':{'sample_rate':16000,'channels':1,'pcm':'s16le','version':1}})
-    chunk=sample['chunk']; segment={'id':key,'source_id':sample['source_id'],'start':chunk['start'],'end':chunk['end'],'core_start':chunk['core_start'],'core_end':chunk['core_end'],'text':sample['result']['text'],'precision':'chunk','overlap_policy':'preserved; boundary repetitions not deleted'}
-    state=State(m['state_dir']); state.put(key,'asr','success',segment); state.close()
-    entry=m['transcription'].setdefault(sample['source_id'],{'status':'pending','segments':[]})
-    if not any(s['id']==key for s in entry['segments']): entry['segments'].append(segment)
-    sample['adoption_evidence']=args.reason; sample['adopted_cache_key']=key; save(m)
+    if not args.reason.strip() or not isinstance(protocol,dict) or not protocol:
+        raise ValueError('Adoption requires explicit verified stream-protocol evidence')
+    recover = args.recover_raw_sha256 is not None
+    state=State(m['state_dir'])
+    try:
+        if recover:
+            restored=recover_json_sample(m,args,protocol,state)
+            if sample and sample.get('complete') and any(sample.get(k)!=v for k,v in restored.items()):
+                raise ValueError('Recovery would replace a different completed sample')
+            sample=sample if sample and sample.get('complete') else restored
+        if not sample or not sample.get('complete'):
+            raise ValueError('Adoption requires a completed JSON sample')
+        proof=sample.get('recovery_evidence')
+        if proof and (proof['protocol_sha256'] != digest(protocol)
+                      or proof['configured_service'] != m['config']['asr_service']):
+            raise ValueError('The recovered sample is bound to a different protocol or service configuration')
+        key=asr.chunk_key(sample['source_id'],sample['chunk'],sample['model'],protocol)
+        chunk=sample['chunk']; segment={'id':key,'source_id':sample['source_id'],'start':chunk['start'],'end':chunk['end'],'core_start':chunk['core_start'],'core_end':chunk['core_end'],'text':sample['result']['text'],'precision':'chunk','overlap_policy':'preserved; boundary repetitions not deleted'}
+        entry=m['transcription'].setdefault(sample['source_id'],{'status':'pending','segments':[]})
+        existing=next((s for s in entry['segments'] if s['id']==key),None)
+        cached=state.get(key)
+        if proof and (existing and existing!=segment or
+                cached and cached['status']=='success' and cached['payload']!=segment):
+            raise ValueError('Recovery conflicts with an existing successful ASR result')
+        if not cached or cached['status']!='success' or cached['payload']!=segment:
+            state.put(key,'asr','success',segment)
+        if not existing: entry['segments'].append(segment)
+        sample.setdefault('adoption_evidence',args.reason)
+        sample['adopted_cache_key']=key
+        m['asr_json_sample']=sample; save(m)
+    finally: state.close()
     return {'adopted':key,'asr_requests':0}
 
 def attach_review_context(args):
@@ -1165,7 +1255,9 @@ def main():
         if name=='gps-build': p.add_argument('--fit-dir',required=True); p.add_argument('--output',required=True); p.add_argument('--date'); p.add_argument('--timezone',default='Asia/Shanghai')
         if name=='configure-source':
             p.add_argument('--role',choices=('camera','drone','unknown')); p.add_argument('--capture-time'); p.add_argument('--unverified-clock',action='store_true'); p.add_argument('--normal-speed',action='store_true'); p.add_argument('--unknown-speed',action='store_true'); p.add_argument('--reason',required=True)
-        if name=='adopt-json-sample': p.add_argument('--protocol',required=True); p.add_argument('--reason',required=True)
+        if name=='adopt-json-sample':
+            p.add_argument('--protocol',required=True); p.add_argument('--reason',required=True)
+            p.add_argument('--recover-raw-sha256', help='Recover the saved legacy NDJSON sample using its recorded SHA-256 and same-chunk stream discovery')
         if name=='attach-review-context': p.add_argument('--context',required=True)
         if name=='naming-plan': p.add_argument('--config',required=True); p.add_argument('--library-root',required=True); p.add_argument('--index',required=True)
         if name=='hardware-benchmark':
