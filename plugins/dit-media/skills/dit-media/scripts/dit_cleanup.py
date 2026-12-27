@@ -7,7 +7,9 @@ import stat
 
 from dit_fs import (checked_lstat, directory_identity, read_json, read_stable_sha256, record_digest,
                     regular_identity, require, scoped_path, stat_identity)
-from dit_transfer import MARKER, SHA256, outside_roots, owned_stage, ownership, receipt_files, stage_root
+from dit_transfer import (ARCHIVE_RECEIPT_VERSION, MARKER, SHA256, outside_roots, owned_stage, ownership,
+                          receipt_files, recorded_stages, require_final_destinations, stage_root, within_staging)
+from photo_selection import VIDEO_SUFFIXES
 
 
 THUMBNAIL = re.compile(r'SYNOPHOTO_THUMB_(?:XL|M|SM|RAW|L|S|XS)\.jpg')
@@ -91,23 +93,23 @@ def check_index(root, path, items, separator, read_csv):
     require(regular_identity(index) == before, 'Archive index changed during readback')
     rows = read_csv(raw)
     primary = {}
-    references = set()
     for row in rows:
         if row['路径']:
             require(row['路径'] not in primary, 'Duplicate indexed archive path')
             primary[row['路径']] = row
-        if row['路径']:
-            for field in ('配套', '关联'):
-                references.update(value for value in (row[field].split(separator) if separator else [row[field]]) if value)
+    indexed, companions = set(), set()
     for item in items:
         name = Path(item['archive_path']).relative_to(root).as_posix()
         row = primary.get(name)
         if row:
             require(row['大小'] == str(item['size']) and row['SHA256'].upper() == item['sha256'],
                     f'Archive index proof differs: {name}')
-        else:
-            require(name in references or any(parent.as_posix() in references for parent in PurePosixPath(name).parents),
-                    f'Archive file not present in configured index: {name}')
+            indexed.add(name)
+            companions.update(row['配套'].split(separator) if separator else [row['配套']])
+    for item in items:
+        name = Path(item['archive_path']).relative_to(root).as_posix()
+        require(name in indexed or (Path(name).suffix.casefold() not in VIDEO_SUFFIXES and name in companions),
+                f'Archive file not present in configured index or exact verified companion link: {name}')
 
 
 def archive_proof(stage, plan, files, archives, read_csv, verify_content=False):
@@ -116,7 +118,9 @@ def archive_proof(stage, plan, files, archives, read_csv, verify_content=False):
     for spec in archives:
         require('index' in spec, 'Specify the published index path, or null for a library without an index')
         data = read_json(spec['receipt'])
-        require(data.get('kind') == 'dit-archive-receipt' and data.get('version') == 1, 'Invalid archive receipt')
+        require(data.get('kind') == 'dit-archive-receipt' and data.get('version') == ARCHIVE_RECEIPT_VERSION,
+                'Archive receipt predates the staging boundary; regenerate its evidence')
+        staging_roots = recorded_stages(data)
         root = Path(data['root'])
         require(root.is_absolute() and root.resolve(strict=True) == root and
                 directory_identity(root) == data['root_identity'], 'Archive root or volume changed')
@@ -128,7 +132,8 @@ def archive_proof(stage, plan, files, archives, read_csv, verify_content=False):
             require(path not in covered, f'Duplicate archive proof for stage file: {path}')
             expected = files[path]
             original_id = item['identity'] if path == item['path'] else item['source_identity']
-            require(original_id == expected['identity'] and item['sha256'] == expected['sha256'] and
+            require(within_staging(Path(item['path']), staging_roots) and
+                    original_id == expected['identity'] and item['sha256'] == expected['sha256'] and
                     SHA256.fullmatch(item['sha256']), f'Archive digest or intermediate identity differs: {path}')
             dest = Path(item['archive_path'])
             require(dest.is_relative_to(root) and not dest.is_relative_to(stage) and
@@ -143,8 +148,12 @@ def archive_proof(stage, plan, files, archives, read_csv, verify_content=False):
             final_destinations.add(dest)
             accepted.append(item)
         require(accepted, 'An archive receipt covers no file from this stage')
+        require_final_destinations((Path(item['archive_path']) for item in accepted), staging_roots)
         if spec['index'] is not None:
             check_index(root, spec['index'], accepted, spec.get('separator'), read_csv)
+        else:
+            require(not any(Path(item['archive_path']).suffix.casefold() in VIDEO_SUFFIXES for item in accepted),
+                    'A video archive requires its published index for cleanup')
         bound.append(record_digest(data))
     require(covered == files.keys(), 'Missing final archive proof for one or more staged files')
     return bound
@@ -154,6 +163,7 @@ def stage_receipt(plan, receipt):
     files = receipt_files(receipt)
     require(receipt['transfer'] == ownership(plan) and receipt['target_root'] == plan['target_root'] and
             receipt['target_identity'] == plan['target_identity'] and
+            Path(plan['target_root']) in recorded_stages(receipt) and
             files.keys() == {item['path'] for item in plan['files']}, 'Readback receipt does not match the stage plan')
     return files
 

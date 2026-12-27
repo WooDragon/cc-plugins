@@ -13,7 +13,9 @@ import tempfile
 from dit_cleanup import apply_cleanup, build_cleanup
 from dit_fs import (directory_identity, read_json, read_stable_sha256, regular_identity,
                     relative_parts, require, save_json)
-from dit_transfer import READBACK, build_transfer, outside_roots, owned_stage, transfer_progress, verify_transfer
+from dit_transfer import (ARCHIVE_RECEIPT_VERSION, READBACK, build_transfer, outside_roots, owned_stage,
+                          recorded_stages, require_final_destinations, transfer_progress, verify_transfer,
+                          within_staging)
 from photo_selection import plan_photo_selection
 
 FIELDS = '路径 原名 来源 大小 SHA256 校验 状态 配套 关联 备注'.split()
@@ -246,8 +248,8 @@ def check_evidence(root, operation, before, after):
     receipt = read_json(proof['receipt'])
     archive = receipt.get('kind') == 'dit-archive-receipt'
     if archive:
-        require(receipt.get('version') == 1 and Path(receipt['root']) == root and
-                directory_identity(root) == receipt['root_identity'], 'Archive receipt belongs to another library')
+        require(receipt.get('version') == ARCHIVE_RECEIPT_VERSION and Path(receipt['root']) == root and
+                directory_identity(root) == receipt['root_identity'], 'Archive receipt version or library does not match')
     else:
         require(receipt.get('method') is None and 'transfer' not in receipt and
                 receipt.get('kind') in ('fastcopy-sha256', 'sha256-manifest'),
@@ -263,6 +265,7 @@ def check_evidence(root, operation, before, after):
     target = relative(root, after['路径'])
     if archive:
         require(str(target) == entry['archive_path'], 'Indexed path does not match the final archive path')
+        require_final_destinations([target], recorded_stages(receipt))
         actual, expected = regular_identity(target), entry['archive_identity']
         reliable = os.name != 'nt' and entry.get('usable_change_time') is True
         keys = actual if reliable else ('size', 'device', 'inode', 'mtime_ns')
@@ -381,12 +384,18 @@ def relocation_plan(root, mapping, receipt=None):
     root = Path(root).resolve(strict=True)
     proof = {}
     readback = False
+    staged_roots = set()
     if receipt:
         data = read_json(receipt)
         readback = data.get('method') == READBACK
         require(data.get('kind') in ('fastcopy-sha256', 'sha256-manifest'), 'Unsupported receipt')
         proof = {key(f['path']): f for f in data['files']}
         require(len(proof) == len(data['files']), 'Duplicate receipt path')
+        if readback:
+            stage = Path(data['target_root'])
+            staged_roots = recorded_stages(data)
+            require(stage in staged_roots and directory_identity(stage) == data['target_identity'],
+                    'Readback stage root or mounted volume changed')
     entries, sources, targets = [], set(), set()
     for item in mapping:
         src, dest = scoped(root, item['source']), scoped(root, item['destination'])
@@ -404,12 +413,17 @@ def relocation_plan(root, mapping, receipt=None):
                     'Receipt missing or staged file changed')
         entry = {'source': str(src), 'destination': str(dest), 'identity': identity}
         if readback:
-            require(regular_identity(src) == verified['identity'], 'Staged file changed after verified readback')
+            require(src.is_relative_to(stage) and str(src) == verified['path'] and
+                    regular_identity(src) == verified['identity'], 'Staged file changed after verified readback')
             entry['verified'] = verified
         entries.append(entry)
     require(not sources.intersection(targets), 'Overlapping/cyclic relocations are not supported')
     require(entries, 'Empty relocation mapping')
-    return {'version': 1, 'kind': 'same-volume-relocation', 'root': str(root), 'files': entries}
+    require_final_destinations((Path(entry['destination']) for entry in entries), staged_roots)
+    plan = {'version': 1, 'kind': 'same-volume-relocation', 'root': str(root), 'files': entries}
+    if readback:
+        plan['staging_roots'] = sorted(map(str, staged_roots))
+    return plan
 
 
 def relocation_state(root, entry):
@@ -438,6 +452,12 @@ def apply_relocation(plan, plan_path, out=None):
     entries = plan['files']
     sources = [key(e['source']) for e in entries]
     targets = [key(e['destination']) for e in entries]
+    staged_roots = recorded_stages(plan) if any('verified' in entry for entry in entries) else ()
+    if staged_roots:
+        require(all('verified' in entry and entry['source'] == entry['verified']['path'] and
+                    within_staging(Path(entry['source']), staged_roots) for entry in entries),
+                'Relocation source does not match its staged-root evidence')
+    require_final_destinations((scoped(root, entry['destination']) for entry in entries), staged_roots)
     if out:
         out = outside_roots(out, root)
         require(not out.exists() and entries and all('verified' in entry for entry in entries),
@@ -479,8 +499,10 @@ def apply_relocation(plan, plan_path, out=None):
         if out:
             require(all(regular_identity(item['archive_path']) == item['archive_identity'] for item in archived),
                     'An archived file changed before its relocation receipt was written')
-            save_json(out, {'version': 1, 'kind': 'dit-archive-receipt', 'root': str(root),
-                            'root_identity': directory_identity(root), 'files': archived})
+            require_final_destinations((Path(item['archive_path']) for item in archived), staged_roots)
+            save_json(out, {'version': ARCHIVE_RECEIPT_VERSION, 'kind': 'dit-archive-receipt',
+                            'root': str(root), 'root_identity': directory_identity(root),
+                            'staging_roots': sorted(map(str, staged_roots)), 'files': archived})
         return {'moved': moved, 'complete': len(entries)}
     finally:
         lock.unlink()

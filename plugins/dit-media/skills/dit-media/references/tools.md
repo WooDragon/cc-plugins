@@ -62,11 +62,11 @@ python dit_tools.py relocate-plan --root <素材库> --mapping <最终归位映�
 python dit_tools.py relocate-apply --plan <move.json> --out <archive.json>
 ```
 
-`relocate-apply --out` 对此类回执记录归位后的精确文件身份，供索引和清理使用。恢复已部分归位的旧执行时，补读先前移动的文件以建立新证据。需要额外读回时仍以原回执摘要核对。索引中的 `evidence.receipt` 指向 `archive.json`，`evidence.path` 填回执中的确切 `archive_path`。索引预检及发布各自复核正式文件身份，介质无法提供可靠变化时间时读实际文件验证摘要。发布并回读需要的索引后，再进入清理预演。
+`relocate-apply --out` 对此类回执记录归位后的精确文件身份，供索引和清理使用。正式路径须在回执链登记的全部暂存根之外，也须在其他可识别的 DIT 暂存根之外。恢复已部分归位的旧执行时，补读先前移动的文件以建立新证据。需要额外读回时仍以原回执摘要核对。索引中的 `evidence.receipt` 指向 `archive.json`，`evidence.path` 填回执中的确切 `archive_path`。索引预检及发布各自复核正式文件身份，介质无法提供可靠变化时间时读实际文件验证摘要。发布并回读需要的索引后，再进入清理预演。
 
 ### 安全清理预演
 
-`archives.json` 是最终归位证据数组。例 `[{"receipt":"<archive.json 绝对路径>","index":"<对应索引绝对路径>"}]`。明确无需索引的照片等目录用 `"index":null`。按多个目标归档时全部列出，覆盖该中转批次的每个已校验文件。库有既有多配套分隔符时给对应条目增加 `separator`。
+`archives.json` 是最终归位证据数组。例 `[{"receipt":"<archive.json 绝对路径>","index":"<对应索引绝对路径>"}]`。归档视频须提供已发布索引，并以每个视频的确切路径、大小和 SHA-256 对账。随视频入库的配套文件可通过同一归档证据中已核实的索引行的 `配套` 精确路径对应，目录引用或无关索引行不能提供清理依据。无需索引的照片库用 `"index":null`。按多个目标归档时全部列出，覆盖该中转批次的每个已校验文件。库有既有多配套分隔符时给对应条目增加 `separator`。
 
 ```text
 python dit_tools.py cleanup-plan --transfer-plan <transfer.json> --receipt <receipt.json> --archives <archives.json> --out <cleanup.json>

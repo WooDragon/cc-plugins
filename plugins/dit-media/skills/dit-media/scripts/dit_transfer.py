@@ -16,6 +16,7 @@ from dit_fs import (checked_lstat, directory_identity, read_json, read_stable_sh
 
 MARKER = '.dit-stage.json'
 READBACK = 'dit-transfer-readback'
+ARCHIVE_RECEIPT_VERSION = 2
 SHA256 = re.compile(r'[A-Fa-f0-9]{64}')
 
 
@@ -196,6 +197,41 @@ def owned_stage(plan):
     return root
 
 
+def recorded_stages(record):
+    raw = record.get('staging_roots')
+    require(isinstance(raw, list) and raw, 'Missing staged-root evidence; regenerate the receipt or plan')
+    roots = {Path(path) for path in raw}
+    require(len(roots) == len(raw) and all(root.is_absolute() and '..' not in root.parts for root in roots),
+            'Invalid staged-root evidence')
+    return roots
+
+
+def managed_stages(paths):
+    candidates = {parent for path in paths for parent in path.parents}
+    found = set()
+    for parent in candidates:
+        try:
+            (parent / MARKER).lstat()
+        except FileNotFoundError:
+            continue
+        found.add(parent)
+    return found
+
+
+def within_staging(path, roots):
+    def portable_parts(candidate):
+        return tuple(unicodedata.normalize('NFC', part).casefold() for part in candidate.parts)
+
+    location = portable_parts(path)
+    return any(location[:len(prefix)] == prefix for prefix in map(portable_parts, roots))
+
+
+def require_final_destinations(paths, staged_roots=()):
+    paths = tuple(paths)
+    require(not any(within_staging(path, staged_roots) for path in paths) and
+            not managed_stages(paths), 'Final archive cannot be inside a DIT staging tree')
+
+
 def transfer_progress(plan):
     root = owned_stage(plan)
     paths = paths_in(root, (item['relative'] for item in plan['files']), missing_ok=True)
@@ -251,9 +287,13 @@ def verify_transfer(plan, previous=None, progress=False):
     require(directory_identity(source) == plan['source_identity'], 'Source root changed')
     sources, targets = paths_in(source, names), paths_in(target, names)
     prior = receipt_files(previous) if previous is not None else {}
+    staging_roots = managed_stages((*sources.values(), *targets.values()))
     if previous is not None:
         require(previous['target_root'] == str(source) and previous['target_identity'] == plan['source_identity'],
                 'Previous receipt does not belong to this intermediate root')
+        parents = recorded_stages(previous)
+        require(source in parents, 'Previous receipt did not bind the intermediate staging root')
+        staging_roots.update(parents)
     reuse = previous is not None and previous.get('usable_change_time') is True and os.name != 'nt'
     meter = VerifyProgress(len(names), sum(item['size'] for item in plan['files']) * (1 if reuse else 2), progress)
     pairs, source_inodes, target_inodes = [], set(), set()
@@ -296,6 +336,7 @@ def verify_transfer(plan, previous=None, progress=False):
     meter.show()
     return {'version': 1, 'kind': 'sha256-manifest', 'method': READBACK, 'transfer': ownership(plan),
             'target_root': str(target), 'target_identity': plan['target_identity'],
+            'staging_roots': sorted(map(str, staging_roots | {target})),
             'usable_change_time': plan['usable_change_time'],
             'previous_receipt_sha256': record_digest(previous) if previous is not None else None,
             'reused_source_hashes': len(entries) if reuse else 0, 'bytes_read': meter.bytes_read, 'files': entries}

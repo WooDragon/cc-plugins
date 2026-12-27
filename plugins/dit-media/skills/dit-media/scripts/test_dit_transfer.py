@@ -195,6 +195,88 @@ class TransferTests(unittest.TestCase):
         self.assertTrue(all(Path(item['archive_path']).exists() for item in finals))
         self.assertEqual({p: (self.card / p).read_bytes() for p in self.media}, self.media)
 
+    def test_video_cleanup_requires_exact_primary_and_companion_on_that_verified_row(self):
+        sidecar = 'PRIVATE/电影M01.XML'
+        self.write(self.card / sidecar, b'<metadata/>')
+        middle = self.root / 'middle'
+        first, _ = self.plan(self.card, middle, [self.video, sidecar], 'first')
+        self.copy(first)
+        prior, _ = self.receipt(first, 'first')
+        library = self.root / 'library'
+        library.mkdir()
+        transfer, _ = self.plan(middle, library / 'stage', [self.video, sidecar], 'second')
+        self.copy(transfer)
+        _, receipt = self.receipt(transfer, 'second', prior)
+        spec, items = self.archive(transfer, receipt, library, 'second')
+        with self.assertRaisesRegex(ValueError, 'requires its published index'):
+            build_cleanup(first, prior, [spec], dit.read_csv)
+
+        index = self.write(library / 'index.csv', dit.csv_bytes([]))
+        spec['index'] = str(index)
+        unrelated = self.write(library / 'archive/unrelated.MP4', b'other')
+        other = dict.fromkeys(dit.FIELDS, '')
+        other.update(路径=unrelated.relative_to(library).as_posix(), 大小='5', 状态='已归档', 配套='archive')
+        dit.apply_plan(dit.make_plan(library, index, [{'before': None, 'after': other}]))
+        with self.assertRaisesRegex(ValueError, 'Archive file not present'):
+            build_cleanup(first, prior, [spec], dit.read_csv)
+
+        video = next(item for item in items if item['archive_path'].endswith('.MP4'))
+        attachment = Path(next(item for item in items if item['archive_path'].endswith('.XML'))['archive_path'])
+        association = attachment.relative_to(library).as_posix()
+        primary = dict(other, 路径=Path(video['archive_path']).relative_to(library).as_posix(),
+                       大小=str(video['size']), SHA256=video['sha256'], 配套='')
+        changes = [{'before': other, 'after': dict(other, 配套=association)},
+                   {'before': None, 'after': primary,
+                    'evidence': {'receipt': spec['receipt'], 'path': video['archive_path']}}]
+        dit.apply_plan(dit.make_plan(library, index, changes))
+        with self.assertRaisesRegex(ValueError, 'exact verified companion link'):
+            build_cleanup(first, prior, [spec], dit.read_csv)
+        self.assertTrue((middle / self.video).exists() and (middle / sidecar).exists())
+        dit.apply_plan(dit.make_plan(library, index, [{'before': primary, 'after': dict(primary, 配套=association)}]))
+        self.assertEqual(self.cleanup(build_cleanup(first, prior, [spec], dit.read_csv))['removed_files'], 2)
+        self.assertTrue(attachment.exists() and unrelated.exists())
+
+    def test_archive_rejects_own_and_other_chain_stages_even_without_a_live_marker(self):
+        library = self.root / 'library'
+        library.mkdir()
+        middle, second = library / 'middle', library / 'stage'
+        first, _ = self.plan(self.card, middle, [self.photo], 'first')
+        self.copy(first)
+        prior, _ = self.receipt(first, 'first')
+        transfer, _ = self.plan(middle, second, [self.photo], 'second')
+        self.copy(transfer)
+        staged, receipt = self.receipt(transfer, 'second', prior)
+        self.assertEqual(set(staged['staging_roots']), {str(middle), str(second)})
+        uploaded = second / self.photo
+        unrelated_stage = library / 'other-stage'
+        self.plan(self.card, unrelated_stage, [self.photo], 'unrelated')
+        for destination in (second / 'renamed.jpg', middle / 'renamed.jpg', unrelated_stage / 'renamed.jpg',
+                            library / 'STAGE' / 'renamed.jpg'):
+            with self.subTest(destination=destination), self.assertRaisesRegex(ValueError, 'inside a DIT staging tree'):
+                dit.relocation_plan(library, [{'source': str(uploaded), 'destination': str(destination)}], receipt)
+        plan = dit.relocation_plan(library, [{'source': str(uploaded), 'destination': str(library / 'final.jpg')}], receipt)
+        plan['files'][0]['destination'] = str(second / 'renamed.jpg')
+        with self.assertRaisesRegex(ValueError, 'inside a DIT staging tree'):
+            dit.apply_relocation(plan, self.records / 'altered-move.json', self.records / 'bad-archive.json')
+        self.assertTrue(uploaded.exists())
+
+        nested = second / 'renamed.jpg'
+        uploaded.rename(nested)  # Reproduce a false archive produced by the old implementation.
+        false_archive = {'version': 1, 'kind': 'dit-archive-receipt', 'root': str(library),
+                         'root_identity': dit.directory_identity(library), 'files': [
+                             {**staged['files'][0], 'archive_path': str(nested),
+                              'archive_identity': dit.regular_identity(nested)}]}
+        old = self.records / 'old-archive.json'
+        dit.save_json(old, false_archive)
+        with self.assertRaisesRegex(ValueError, 'predates the staging boundary'):
+            build_cleanup(first, prior, [{'receipt': str(old), 'index': None}], dit.read_csv)
+        (second / MARKER).unlink()
+        forged = self.records / 'bad-new-archive.json'
+        dit.save_json(forged, {**false_archive, 'version': 2, 'staging_roots': staged['staging_roots']})
+        with self.assertRaisesRegex(ValueError, 'inside a DIT staging tree'):
+            build_cleanup(first, prior, [{'receipt': str(forged), 'index': None}], dit.read_csv)
+        self.assertTrue(nested.exists() and (middle / self.photo).exists())
+
     def test_known_auxiliary_is_cleaned_and_unknown_or_changed_items_block(self):
         library = self.root / 'library'
         library.mkdir()
