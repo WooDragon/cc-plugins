@@ -6,29 +6,17 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 import tempfile
 
+from dit_cleanup import apply_cleanup, build_cleanup
+from dit_fs import (directory_identity, read_json, read_stable_sha256, regular_identity,
+                    relative_parts, require, save_json)
+from dit_transfer import READBACK, build_transfer, outside_roots, owned_stage, transfer_progress, verify_transfer
 from photo_selection import plan_photo_selection
 
 FIELDS = '路径 原名 来源 大小 SHA256 校验 状态 配套 关联 备注'.split()
-
-
-def require(ok, message):
-    if not ok:
-        raise ValueError(message)
-
-
-def read_json(path):
-    return json.loads(Path(path).read_text(encoding='utf-8-sig'))
-
-
-def save_json(path, data):
-    # Never overwrite a manifest/plan left by a prior run.
-    with Path(path).open('x', encoding='utf-8', newline='\n') as stream:
-        json.dump(data, stream, ensure_ascii=False, indent=2)
-        stream.write('\n')
 
 
 def digest(data):
@@ -40,12 +28,7 @@ def key(path):
 
 
 def relative(root, value):
-    require(isinstance(value, str) and value, 'Empty relative path')
-    parts = value.split('/')
-    require(not PurePosixPath(value).is_absolute() and
-            all(p not in ('', '.', '..') and not p.endswith((' ', '.')) for p in parts)
-            and not any(c in value for c in '\\:*?"<>|\r\n\0'),
-            f'Unsafe or noncanonical relative path: {value}')
+    parts = relative_parts(value)
     dest = root.joinpath(*parts).resolve()
     require(dest.is_relative_to(root.resolve()), f'Path escapes root: {value}')
     return dest
@@ -161,16 +144,8 @@ def sha256_log_entries(path):
 
 def stable_sha256(path):
     """Read a file once and reject it if its identity or metadata changes during that read."""
-    path = Path(path)
-    require(path.is_file() and not path.is_symlink(), 'SHA-256 manifest path must be a regular non-symlink file')
-    before = verification_identity(path)
-    hasher = hashlib.sha256()
-    with path.open('rb') as stream:
-        while block := stream.read(1024 * 1024):
-            hasher.update(block)
-    after = verification_identity(path)
-    require(before == after, 'File changed while its SHA-256 was being verified')
-    return hasher.hexdigest().upper(), after
+    before = regular_identity(path)
+    return read_stable_sha256(path, before), before
 
 
 def verify_sha256_manifests(source_log, target_log, manifest):
@@ -277,6 +252,10 @@ def check_evidence(root, operation, before, after):
             'Receipt hash/size does not match indexed file')
     require(after['路径'] and relative(root, after['路径']).stat().st_mtime_ns == entry['mtime_ns'],
             'Current file timestamp differs from verified receipt')
+    if receipt.get('method') == READBACK:
+        actual = file_identity(relative(root, after['路径']))
+        require(all(actual[name] == entry['identity'][name] for name in actual),
+                'Indexed file identity differs from DIT readback receipt')
 
 
 def merge(root, rows, operations, separator=None):
@@ -368,12 +347,6 @@ def file_identity(path):
             'device': stat.st_dev, 'inode': stat.st_ino}
 
 
-def verification_identity(path):
-    identity = file_identity(path)
-    identity['ctime_ns'] = path.stat().st_ctime_ns
-    return identity
-
-
 def scoped(root, value):
     p = Path(value)
     require(p.is_absolute(), 'Relocation paths must be absolute')
@@ -390,8 +363,10 @@ def scoped(root, value):
 def relocation_plan(root, mapping, receipt=None):
     root = Path(root).resolve(strict=True)
     proof = {}
+    readback = False
     if receipt:
         data = read_json(receipt)
+        readback = data.get('method') == READBACK
         require(data.get('kind') in ('fastcopy-sha256', 'sha256-manifest'), 'Unsupported receipt')
         proof = {key(f['path']): f for f in data['files']}
         require(len(proof) == len(data['files']), 'Duplicate receipt path')
@@ -410,7 +385,11 @@ def relocation_plan(root, mapping, receipt=None):
             verified = proof.get(key(src))
             require(verified and all(verified[k] == identity[k] for k in ('size', 'mtime_ns')),
                     'Receipt missing or staged file changed')
-        entries.append({'source': str(src), 'destination': str(dest), 'identity': identity})
+        entry = {'source': str(src), 'destination': str(dest), 'identity': identity}
+        if readback:
+            require(regular_identity(src) == verified['identity'], 'Staged file changed after verified readback')
+            entry['verified'] = verified
+        entries.append(entry)
     require(not sources.intersection(targets), 'Overlapping/cyclic relocations are not supported')
     require(entries, 'Empty relocation mapping')
     return {'version': 1, 'kind': 'same-volume-relocation', 'root': str(root), 'files': entries}
@@ -428,28 +407,43 @@ def relocation_state(root, entry):
         while not ancestor.exists(): ancestor = ancestor.parent
         require(src.anchor.casefold() == dest.anchor.casefold() and
                 ancestor.stat().st_dev == expected['device'], 'Cross-volume move forbidden')
+        if 'verified' in entry:
+            require(regular_identity(src) == entry['verified']['identity'], 'Staged file changed after readback')
         return src, dest, 'pending'
     require(dest.is_file() and file_identity(dest) == expected,
             'Neither original nor matching relocated file exists; inspect manually')
     return src, dest, 'complete'
 
 
-def apply_relocation(plan, plan_path):
+def apply_relocation(plan, plan_path, out=None):
     require(plan.get('kind') == 'same-volume-relocation', 'Wrong relocation plan')
     root = Path(plan['root']).resolve(strict=True)
     entries = plan['files']
     sources = [key(e['source']) for e in entries]
     targets = [key(e['destination']) for e in entries]
+    if out:
+        out = outside_roots(out, root)
+        require(not out.exists() and entries and all('verified' in entry for entry in entries),
+                'Use a new archive receipt path and a DIT readback receipt for every relocated file')
     require(len(set(sources)) == len(entries) == len(set(targets)) and
             not set(sources).intersection(targets), 'Duplicate/overlapping relocation paths')
     lock = Path(str(plan_path) + '.lock')
     with lock.open('x', encoding='utf-8') as stream: stream.write(str(os.getpid()))
     try:
         for entry in entries: relocation_state(root, entry)  # Full preflight before mutation.
-        moved = 0
+        moved, archived = 0, []
         for entry in entries:
             src, dest, state = relocation_state(root, entry)
-            if state == 'complete': continue
+            if out and (state != 'pending' or not entry['verified'].get('usable_change_time')):
+                # A previous run may have moved the file before it saved its post-move identity.
+                existing = dest if state == 'complete' else src
+                current = regular_identity(existing)
+                require(read_stable_sha256(existing, current) == entry['verified']['sha256'],
+                        'Relocation file does not match its readback digest')
+            if state == 'complete':
+                if out:
+                    archived.append({**entry['verified'], 'archive_path': str(dest), 'archive_identity': current})
+                continue
             dest.parent.mkdir(parents=True, exist_ok=True)
             src, dest, state = relocation_state(root, entry)
             if state == 'pending':
@@ -462,6 +456,14 @@ def apply_relocation(plan, plan_path):
             elif state == 'linked': src.unlink()
             require(file_identity(dest) == entry['identity'] and not src.exists(), 'Relocation postcheck failed')
             moved += 1
+            if out:
+                archived.append({**entry['verified'], 'archive_path': str(dest),
+                                 'archive_identity': regular_identity(dest)})
+        if out:
+            require(all(regular_identity(item['archive_path']) == item['archive_identity'] for item in archived),
+                    'An archived file changed before its relocation receipt was written')
+            save_json(out, {'version': 1, 'kind': 'dit-archive-receipt', 'root': str(root),
+                            'root_identity': directory_identity(root), 'files': archived})
         return {'moved': moved, 'complete': len(entries)}
     finally:
         lock.unlink()
@@ -484,6 +486,21 @@ def main():
     p.add_argument('--exit-code', required=True, type=int)
     p = sub.add_parser('verify-sha256-manifests')
     for arg in ('source-log', 'target-log', 'manifest', 'out'): p.add_argument('--' + arg, required=True)
+    p = sub.add_parser('transfer-plan', help='Freeze approved paths and create a new owned stage')
+    for arg in ('source-root', 'target-root', 'paths', 'out', 'files-from'):
+        p.add_argument('--' + arg, required=True)
+    p.add_argument('--list-format', choices=('rsync', 'fastcopy'), default='rsync')
+    p = sub.add_parser('transfer-check', help='Check staged copy progress by size')
+    p.add_argument('--plan', required=True)
+    p = sub.add_parser('verify-transfer', help='Create a DIT receipt in one SHA-256 readback pass')
+    p.add_argument('--plan', required=True); p.add_argument('--out', required=True)
+    p.add_argument('--source-receipt'); p.add_argument('--progress', action='store_true')
+    p = sub.add_parser('cleanup-plan', help='Preview cleanup of a DIT-owned stage after final archival proof')
+    for arg in ('transfer-plan', 'receipt', 'archives', 'out'):
+        p.add_argument('--' + arg, required=True)
+    p = sub.add_parser('cleanup-apply', help='Apply an inspected cleanup preview')
+    p.add_argument('--plan', required=True)
+    p.add_argument('--confirm', action='store_true', required=True)
     p = sub.add_parser('index-plan')
     for arg in ('root', 'index', 'changes', 'out'): p.add_argument('--' + arg, required=True)
     p.add_argument('--separator', help='Only supply the separator already used by this library')
@@ -493,6 +510,7 @@ def main():
     for arg in ('root', 'mapping', 'out'): p.add_argument('--' + arg, required=True)
     p.add_argument('--receipt')
     p = sub.add_parser('relocate-apply'); p.add_argument('--plan', required=True)
+    p.add_argument('--out', help='Save the archive identity receipt for a verified transfer')
     args = parser.parse_args()
     try:
         if args.command == 'snapshot':
@@ -506,11 +524,45 @@ def main():
                 print(json.dumps(result, ensure_ascii=False))
                 parser.exit(1, 'ERROR: Photo selection requires review; see the output issues.\n')
         elif args.command == 'verify-fastcopy':
-            data = verify_fastcopy(args.log, read_json(args.manifest), args.exit_code)
+            manifest = read_json(args.manifest)
+            if isinstance(manifest, dict):
+                owned_stage(manifest)
+                manifest = manifest['files']
+            data = verify_fastcopy(args.log, manifest, args.exit_code)
             save_json(args.out, data); result = {'verified_files': len(data['files'])}
         elif args.command == 'verify-sha256-manifests':
             data = verify_sha256_manifests(args.source_log, args.target_log, read_json(args.manifest))
             save_json(args.out, data); result = {'verified_files': len(data['files'])}
+        elif args.command == 'transfer-plan':
+            result = build_transfer(args.source_root, args.target_root, read_json(args.paths), args.out,
+                                    args.files_from, args.list_format)
+        elif args.command == 'transfer-check':
+            result = transfer_progress(read_json(args.plan))
+        elif args.command == 'verify-transfer':
+            plan = read_json(args.plan)
+            out = outside_roots(args.out, Path(plan['source_root']), Path(plan['target_root']))
+            require(not out.exists(), 'Use a new transfer receipt path')
+            previous = read_json(args.source_receipt) if args.source_receipt else None
+            data = verify_transfer(plan, previous, args.progress)
+            save_json(out, data)
+            result = {'verified_files': len(data['files']), 'bytes_read': data['bytes_read'],
+                      'reused_source_hashes': data['reused_source_hashes']}
+        elif args.command == 'cleanup-plan':
+            plan = read_json(args.transfer_plan)
+            out = outside_roots(args.out, Path(plan['source_root']), Path(plan['target_root']))
+            data = build_cleanup(plan, read_json(args.receipt), read_json(args.archives), read_csv)
+            save_json(out, data)
+            result = {'preview': True, 'entries': len(data['entries']), 'stage': plan['target_root']}
+        elif args.command == 'cleanup-apply':
+            data = read_json(args.plan)
+            plan = data['transfer_plan']
+            lock = outside_roots(args.plan + '.lock', Path(plan['source_root']), Path(plan['target_root']))
+            with lock.open('x', encoding='utf-8') as stream:
+                stream.write(str(os.getpid()))
+            try:
+                result = apply_cleanup(data, read_csv)
+            finally:
+                lock.unlink()
         elif args.command == 'index-plan':
             data = make_plan(args.root, args.index, read_json(args.changes), args.separator)
             save_json(args.out, data); result = {k: data[k] for k in ('affected_rows', 'total_rows')}
@@ -518,7 +570,7 @@ def main():
         elif args.command == 'relocate-plan':
             data = relocation_plan(args.root, read_json(args.mapping), args.receipt)
             save_json(args.out, data); result = {'planned_files': len(data['files'])}
-        elif args.command == 'relocate-apply': result = apply_relocation(read_json(args.plan), args.plan)
+        elif args.command == 'relocate-apply': result = apply_relocation(read_json(args.plan), args.plan, args.out)
         else:
             rows = read_csv(Path(args.index).read_bytes())
             validate_rows(Path(args.root).resolve(strict=True), rows, set(range(len(rows))), args.separator)
