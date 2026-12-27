@@ -16,7 +16,7 @@ python scripts/vlog_daily_index.py shot-work --state LOCAL_STATE --native-capabi
 
 补采包只交max一次，同时写逐核心帧可见事实与跨帧变化，不另跑medium看同图。初筛完成但尚有未处置动态候选时`daily-package`明确阻断；复看导入后，日级Sol一次消费完整事实和`visual_changes`，独立地理/ROOT门槛保留。晚到地理补采仍使相关下游过期，定向修订。
 
-`shot-work`返回`spawn`时，只读短action的task_path和原样native_contract；ROOT或明确授权且宿主支持的独立协调者真实创建worker，再记录真实canonical ID：
+`shot-work`在返回`spawn`前创建每个成员的结果目录。worker按薄任务给出的`result_path`直接写入结果。ROOT或明确授权且宿主支持的独立协调者只读短action的task_path和原样native_contract，真实创建worker，再记录真实canonical ID：
 
 ```text
 python scripts/vlog_daily_index.py shot-work --state LOCAL_STATE --bundle-id BUNDLE --native-agent-id ACTUAL_NATIVE_ID
