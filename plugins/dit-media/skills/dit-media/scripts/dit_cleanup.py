@@ -118,12 +118,17 @@ def check_index(root, path, items, videos, separator, read_csv):
     return video_companions
 
 
-def archive_root(data):
+def checked_archive_root(data):
     require(data.get('kind') == 'dit-archive-receipt' and data.get('version') == ARCHIVE_RECEIPT_VERSION,
             'Archive receipt predates the staging boundary; regenerate its evidence')
     root = Path(data['root'])
-    require(root.is_absolute() and root.resolve(strict=True) == root and
-            directory_identity(root) == data['root_identity'], 'Archive root or volume changed')
+    require(root.is_absolute() and root.resolve(strict=True) == root, 'Archive root or volume changed')
+    return root, directory_identity(root)
+
+
+def archive_root(data):
+    root, identity = checked_archive_root(data)
+    require(identity == data['root_identity'], 'Archive root or volume changed')
     return root
 
 

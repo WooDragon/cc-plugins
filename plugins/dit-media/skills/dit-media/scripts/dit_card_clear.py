@@ -127,6 +127,8 @@ def clear_summary(plan):
             'files': len(entries), 'bytes': sum(item['identity']['size'] for item in entries.values()),
             'without_backup_check': sum(item['basis'] == 'rejected' for item in entries.values()),
             'with_archive_proof': len(plan['archive_proofs']),
+            'with_nfs_archive_readback_required': sum('rebound_nfs_mount' in item
+                                                      for item in plan['archive_proofs'].values()),
             'possible_passive_appledouble': sum('possible_appledouble' in item for item in entries.values()),
             'source_directories': [{'path': path, 'basis': basis, 'files': len(sizes), 'bytes': sum(sizes)}
                                    for (path, basis), sizes in sorted(sources.items())],
