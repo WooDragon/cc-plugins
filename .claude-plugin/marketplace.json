@@ -139,8 +139,8 @@
     },
     {
       "name": "dit-media",
-      "description": "Camera media archiving and DIT — verified transfer receipts, same-volume relocation and source-adjacent ten-column CSV indexes",
-      "version": "0.1.1",
+      "description": "Camera media archiving and DIT with XMP photo selection, verified transfer receipts, same-volume relocation and source-adjacent CSV indexes",
+      "version": "0.2.0",
       "author": {
         "name": "WooDragon"
       },

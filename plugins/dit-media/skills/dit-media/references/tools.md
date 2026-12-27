@@ -15,6 +15,30 @@ python dit_tools.py check-source --snapshot <source.json>
 
 记录完整文件集合、大小和纳秒修改时间；第二条在复制结束后检查源是否变化。它不计算媒体哈希，不把大小/时间一致冒充内容校验。拒绝链接或越界目录。
 
+### 照片选片清单
+
+归档照片时，使用整张卡的快照，以全卡照片组判断是否存在勾选。使用备份盘时，`snapshot --root` 应指向这一张卡的完整副本。命令使用快照的根作为整个选片范围，归档范围须在选片后落实到映射。
+
+```text
+python dit_tools.py photo-selection --snapshot <source.json> --out <selection.json>
+```
+
+同目录、同主文件名的照片及 XMP 属于一个组。如 `DCIM/100MSDCF/DSC00001.ARW`、`DSC00001.JPG`、`DSC00001.xmp`。支持 PhotoPicker `xmpDM:good` 的 `true`、`false` 和空值，以及 Lightroom Classic `xmpDM:pick` 和 Nitro `Flag` 的 `1`、`-1`、`0`。按命名空间读取属性或元素。星级、颜色、Photo Mechanic `Tagged`、隐藏文件和 Sony `PRIVATE/M4ROOT` 视频目录中的相机附属文件不参与照片选片。
+
+- `rule: picked` 表示卡上有勾选。勾选组进入归档，打叉组跳过。无旗标及无侧车的组为未标记，请将报告中 `action: confirm` 的组列给用户。
+- `rule: all` 表示确认全卡无勾。勾、叉和未标记的实际统计仍保留，全部照片组进入归档候选。
+- `rule: review` 表示有证据待复核。举例包括 XMP 损坏、旗标冲突、无对应照片的勾、同名分组歧义，以及 PhotoPicker 数据库里的勾或叉缺少对应 XMP 旗标。数据库只读，用于核对完整性和一致性。空库忽略，只有未标记记录且 XMP 无旗标的情形按未标记处理。CLI 写出 `issues` 并退出 1，`archive_files` 为空。保留报告，复核后用全卡快照重新规划。
+
+确认后在同一快照上另写报告。`--include-unmarked` 可逐组重复，参数取报告中的 `group` 相对路径。用户确认跳过剩余组时，加 `--skip-remaining-unmarked`。
+
+```text
+python dit_tools.py photo-selection --snapshot <source.json> --out <confirmed.json> --include-unmarked 'DCIM/100MSDCF/DSC00002' --skip-remaining-unmarked
+```
+
+报告含 `root`、`status`、`counts`、`groups` 和 `archive_files`。根据 `root` 解析 `archive_files` 的相对路径，逐文件形成照片的源→目标映射和复制清单。在确认待定组后固定完整映射，或根据用户明确的部分归档范围采用已确认文件。视频分支按原有流程形成映射。
+
+开始复制前，按同样的确认参数另写一份最新选片报告，核对 `rule`、`status`、`groups` 和 `archive_files` 与建映射时一致。有变化时重新确认受影响组。复制前后用同一快照运行 `check-source`，检查文件集合、大小和时间。复制回执只对应本次实际归档文件，整卡完整性与清卡另行判断。
+
 ## 2. 复制结果回执
 
 先按 transfer.md 调用 FastCopy 并保存真实退出码。每批使用新的逐文件日志，不追加旧运行。准备期望清单：
@@ -81,7 +105,7 @@ python dit_tools.py index-check --root <素材根> --index <素材.csv>
 ## 验证与收尾
 
 ```text
-python -m unittest discover -s <技能目录>/scripts -p "test_dit_tools.py" -v
+python -m unittest discover -s <技能目录>/scripts -p "test_*.py" -v
 ```
 
 测试在独立临时目录运行，不碰真实媒体。共享工具和测试保留在技能目录；每次只生成输入数据与执行回执。成功且当前路径、索引、源状态均核对后，清理本任务临时清单和日志；失败时保留计划及证据用于续作。
