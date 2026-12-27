@@ -4,7 +4,7 @@
 
 ## 安装
 
-此插件版本为 `0.3.0`，技能位于 [`skills/dit-media/`](./skills/dit-media/)。
+此插件版本为 `0.4.0`，技能位于 [`skills/dit-media/`](./skills/dit-media/)。
 
 Claude Code：
 
@@ -32,7 +32,7 @@ npx skills add WooDragon/cc-plugins -g
 
 ## 照片选片
 
-归档照片时以全卡快照读取同名 XMP。全卡有勾时归档勾选组、跳过打叉组，并列出未标记组供确认。确认没有勾时全部照片组进入归档候选。使用者可在[选片清单](./skills/dit-media/references/tools.md#照片选片清单)查看预览和确认命令。
+归档照片时以全卡快照读取同名 XMP。打叉照片始终跳过。有勾时归档勾选组并请用户确认未标记组，无勾时默认归档所有非叉照片。经用户另行授权清卡时，当前明确打叉的照片组可免核对备份一并删除，其他素材仍需核对正式归档与备份要求。见[选片清单与清卡用法](./skills/dit-media/references/tools.md#另行授权清卡)。
 
 ## 索引与查询配合
 

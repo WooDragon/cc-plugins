@@ -23,10 +23,15 @@ FLAG_FIELDS = {
     NITRO + 'Flag': NUMERIC_FLAGS,
 }
 DATABASE_NAME = 'photopicker.sqlite'
+SELECTION_VERSION = 2
 
 
 def group_key(path):
     return path.parent.as_posix(), path.stem.casefold()
+
+
+def video_xmp_keys(path):
+    return group_key(path), (path.parent.as_posix(), path.name.casefold())
 
 
 def is_photo_area(path):
@@ -75,7 +80,7 @@ def database_rows(path):
         return database.execute('SELECT baseName, pick FROM images').fetchall()
 
 
-def check_database(root, database, groups, evidence, issues):
+def check_database(root, database, groups, sidecars, evidence, issues):
     def issue(reason, name=None):
         item = {'path': database.as_posix(), 'reason': reason}
         if name is not None:
@@ -95,6 +100,8 @@ def check_database(root, database, groups, evidence, issues):
             issue('unsupported PhotoPicker image record')
             continue
         key = group_key(database.with_name(name + '.xmp'))
+        if key not in groups and key not in sidecars:
+            continue  # Authorized card clear can leave database history with no live files.
         if key in seen:
             issue('duplicate PhotoPicker image record', name)
             continue
@@ -126,7 +133,7 @@ def plan_photo_selection(root, files, include_unmarked=(), skip_remaining_unmark
         elif suffix == '.xmp':
             sidecars[group_key(path)].append(path)
         elif suffix in VIDEO_SUFFIXES:
-            video_sidecar_keys.update((group_key(path), (path.parent.as_posix(), path.name.casefold())))
+            video_sidecar_keys.update(video_xmp_keys(path))
         elif path.name.casefold() == DATABASE_NAME and metadata['size']:
             databases.append(path)
         elif path.name.casefold() in (DATABASE_NAME + '-wal', DATABASE_NAME + '-journal') and metadata['size']:
@@ -160,10 +167,10 @@ def plan_photo_selection(root, files, include_unmarked=(), skip_remaining_unmark
 
     if not journals:
         for database in databases:
-            check_database(root, database, groups, evidence, issues)
+            check_database(root, database, groups, sidecars, evidence, issues)
 
     counts = Counter(group['flag'] for group in groups.values())
-    rule = 'review' if issues else 'picked' if counts['picked'] else 'all'
+    rule = 'review' if issues else 'picked' if counts['picked'] else 'non_rejected'
     unmarked = {group['group'] for group in groups.values() if group['flag'] == 'unmarked'}
     included = set(include_unmarked)
     if rule != 'review' and (included or skip_remaining_unmarked):
@@ -175,10 +182,12 @@ def plan_photo_selection(root, files, include_unmarked=(), skip_remaining_unmark
         flag = group['flag']
         if rule == 'review':
             action = 'review'
-        elif rule == 'all' or flag == 'picked' or group['group'] in included:
+        elif flag == 'rejected':
+            action = 'skip'
+        elif rule == 'non_rejected' or flag == 'picked' or group['group'] in included:
             action = 'archive'
             archive_files.extend(group['files'])
-        elif flag == 'rejected' or skip_remaining_unmarked:
+        elif skip_remaining_unmarked:
             action = 'skip'
         else:
             action = 'confirm'
@@ -186,7 +195,7 @@ def plan_photo_selection(root, files, include_unmarked=(), skip_remaining_unmark
     actions = Counter(group['action'] for group in groups.values())
     status = 'blocked' if issues else 'pending' if actions['confirm'] else 'ready'
     return {
-        'version': 1, 'kind': 'photo-selection', 'root': str(root), 'status': status, 'rule': rule,
+        'version': SELECTION_VERSION, 'kind': 'photo-selection', 'root': str(root), 'status': status, 'rule': rule,
         'counts': {**{flag: counts[flag] for flag in ('picked', 'rejected', 'unmarked', 'unknown')},
                    'archive_groups': actions['archive'], 'skip_groups': actions['skip'],
                    'confirm_groups': actions['confirm'], 'archive_files': len(archive_files)},

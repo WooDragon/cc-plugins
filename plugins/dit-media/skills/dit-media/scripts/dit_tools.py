@@ -10,6 +10,8 @@ from pathlib import Path
 import re
 import tempfile
 
+from dit_card_clear import (apply_card_clear, build_card_clear, card_clear_status, clear_summary, inspect_card,
+                            record_destination)
 from dit_cleanup import apply_cleanup, build_cleanup
 from dit_fs import (directory_identity, read_json, read_stable_sha256, regular_identity,
                     relative_parts, require, save_json)
@@ -36,18 +38,21 @@ def relative(root, value):
     return dest
 
 
-def snapshot(root):
+def snapshot(root, same_volume=False):
     root = Path(root).resolve(strict=True)
     require(root.is_dir(), 'Snapshot root must be a directory')
+    device = root.stat().st_dev if same_volume else None
     def scan_error(error):
         raise error
     files = {}
     for base, directories, names in os.walk(root, onerror=scan_error):
         for name in directories + names:
             p = Path(base, name)
-            require(not p.is_symlink() and not (getattr(p.lstat(), 'st_file_attributes', 0) & 1024)
+            entry = p.lstat()
+            require(not p.is_symlink() and not (getattr(entry, 'st_file_attributes', 0) & 1024)
                     and p.resolve().is_relative_to(root),
                     f'Linked path not supported: {p}')
+            require(device is None or entry.st_dev == device, f'Card snapshot cannot cross a mounted volume: {p}')
         for name in names:
             p = Path(base, name)
             s = p.stat()
@@ -544,6 +549,21 @@ def main():
     p = sub.add_parser('cleanup-apply', help='Apply an inspected cleanup preview')
     p.add_argument('--plan', required=True)
     p.add_argument('--confirm', action='store_true', required=True)
+    p = sub.add_parser('card-clear-plan', help='Preview an explicitly scoped clear of a verified SD card')
+    for arg in ('card-root', 'snapshot', 'out'):
+        p.add_argument('--' + arg, required=True)
+    scope = p.add_mutually_exclusive_group(required=True)
+    scope.add_argument('--paths', help='Approved card-relative paths as a JSON array')
+    scope.add_argument('--rejected-only', action='store_true', help='Propose all explicitly rejected photo groups')
+    p.add_argument('--archives', help='Formal archive evidence for the selected non-rejected files')
+    p = sub.add_parser('card-clear-apply', help='Delete reviewed originals after explicit confirmation')
+    p.add_argument('--plan', required=True)
+    p.add_argument('--confirm', required=True, metavar='PLAN_SHA256')
+    p.add_argument('--report', required=True, help='New off-card JSON Lines execution report')
+    p = sub.add_parser('card-clear-check', help='Identify a card or reconcile it with a clear preview without writing')
+    check = p.add_mutually_exclusive_group(required=True)
+    check.add_argument('--card-root', help='Identify the current mounted SD card and summarize raw selection flags')
+    check.add_argument('--plan', help='Reconcile the current card with an approved preview')
     p = sub.add_parser('index-plan')
     for arg in ('root', 'index', 'changes', 'out'): p.add_argument('--' + arg, required=True)
     p.add_argument('--separator', help='Only supply the separator already used by this library')
@@ -606,6 +626,19 @@ def main():
                 result = apply_cleanup(data, read_csv, args.plan + '.finalizing.json')
             finally:
                 lock.unlink()
+        elif args.command == 'card-clear-plan':
+            root = Path(args.card_root)
+            out = outside_roots(args.out, root.resolve())
+            require(not out.exists(), 'Use a new card clear plan path')
+            data = build_card_clear(root, read_json(args.snapshot), read_json(args.paths) if args.paths else None,
+                                    args.archives, snapshot, read_csv)
+            save_json(record_destination(out, root, data['archive_proofs']), data)
+            result = clear_summary(data)
+        elif args.command == 'card-clear-apply':
+            result = apply_card_clear(read_json(args.plan), args.confirm, args.report, snapshot, read_csv)
+        elif args.command == 'card-clear-check':
+            result = (card_clear_status(read_json(args.plan), snapshot) if args.plan
+                      else inspect_card(args.card_root, snapshot))
         elif args.command == 'index-plan':
             data = make_plan(args.root, args.index, read_json(args.changes), args.separator)
             save_json(args.out, data); result = {k: data[k] for k in ('affected_rows', 'total_rows')}
