@@ -114,7 +114,7 @@ class ASRClient:
                         if not stream:
                             if content_type not in ('application/json', *NDJSON_TYPES):
                                 raise UnknownServerState('Unsupported non-stream response content type: '+content_type)
-                            if response.status_code == 206 or (content_type in NDJSON_TYPES and response.status_code != 200):
+                            if response.status_code != 200:
                                 raise UnknownServerState('Non-stream response did not return a complete HTTP result')
                             body=bytearray()
                             for part in response.iter_bytes():

@@ -989,13 +989,17 @@ def asr_json_sample(args):
     if m['config'].get('asr_disabled'): raise ValueError('asr-json-sample is unavailable for a --no-asr run')
     source=next((s for s in selected_sources(m,args) if asr.audio_plan(s)['chunks']),None)
     if source is None: raise ValueError('Choose a readable confirmed camera with audio')
-    chunk=asr.audio_plan(source)['chunks'][0]; directory=Path(m['temp_dir'])/'asr-verification'; directory.mkdir(parents=True,exist_ok=True)
+    chunk=asr.audio_plan(source)['chunks'][0]
     previous=m.get('asr_json_sample',{})
-    if previous.get('complete') and previous.get('source_id')==source['id'] and previous.get('model')==m['config']['asr_model'] and previous.get('chunk')==chunk and previous.get('service')==m['config']['asr_service']:
+    previous_service=previous.get('recovery_evidence',{}).get('configured_service',previous.get('service'))
+    if previous.get('complete') and previous.get('source_id')==source['id'] and previous.get('model')==m['config']['asr_model'] and previous.get('chunk')==chunk and previous_service==m['config']['asr_service']:
         return {'reused':True,'raw_output':str(Path(m['state_dir'])/'asr-json-sample.json'),'wav':previous['wav'],'source_id':source['id'],'complete':True,'asr_requests':0}
-    wav=directory/'sample.wav'; raw=Path(m['state_dir'])/'asr-json-sample.json'
+    wav=Path(m['temp_dir'])/'asr-verification'/source['id']/(digest(chunk)+'.wav')
+    wav.parent.mkdir(parents=True,exist_ok=True)
+    raw=Path(m['state_dir'])/'asr-json-sample.json'
     if not media.valid_audio(wav,chunk['end']-chunk['start']): media.extract_audio(m['config']['ffmpeg'],source,chunk['start'],chunk['end'],wav)
-    m['temporary_artifacts'].append(str(wav)); save(m)
+    if str(wav) not in m['temporary_artifacts']: m['temporary_artifacts'].append(str(wav))
+    save(m)
     client=asr.ASRClient(m['config']['asr_service'],model=m['config']['asr_model']); client.preflight()
     result=client.transcribe(wav,raw,stream=False)
     m['asr_json_sample']={'source_id':source['id'],'chunk':chunk,'model':m['config']['asr_model'],'service':m['config']['asr_service'],'result':result,'wav':str(wav),'complete':True}; save(m)
@@ -1010,8 +1014,9 @@ def recover_json_sample(m, args, protocol, state):
     if not chunks:
         raise ValueError('Recovery requires a readable confirmed camera with audio')
     source_id, chunk = source['id'], chunks[0]
-    model, service = m['config']['asr_model'], m['config']['asr_service']
-    raw_bytes = (Path(m['state_dir'])/'asr-json-sample.json').read_bytes()
+    model = m['config']['asr_model']
+    raw_path = Path(m['state_dir'])/'asr-json-sample.json'
+    raw_bytes = raw_path.read_bytes()
     raw_hash = hashlib.sha256(raw_bytes).hexdigest()
     if raw_hash != args.recover_raw_sha256.lower():
         raise ValueError('Saved non-stream response does not match the recorded SHA-256')
@@ -1034,6 +1039,11 @@ def recover_json_sample(m, args, protocol, state):
     registered = set(m['temporary_artifacts'])
     if not {str(stream_wav), str(stream_raw), str(sample_wav)} <= registered:
         raise ValueError('Recovery requires the registered uploads and stream response for this run')
+    sample_time, raw_time, upload_time, stream_time = (
+        path.stat().st_mtime_ns for path in (sample_wav, raw_path, stream_wav, stream_raw)
+    )
+    if not sample_time <= raw_time <= upload_time <= stream_time:
+        raise ValueError('Saved WAVs and responses do not follow the original request order')
     audio_hash = store.file_hash(sample_wav)
     if audio_hash != store.file_hash(stream_wav):
         raise ValueError('Saved non-stream and stream uploads do not match')
@@ -1052,8 +1062,9 @@ def recover_json_sample(m, args, protocol, state):
     if not result['text'].strip() or result['text'] != verified['text']:
         raise ValueError('Non-stream text must match the complete verified stream transcript')
     proof = {'raw_sha256':raw_hash, 'stream_sha256':hashlib.sha256(stream_bytes).hexdigest(),
-             'audio_sha256':audio_hash, 'discovery_key':discovery_key, 'protocol_sha256':digest(protocol)}
-    return {'source_id':source_id,'chunk':chunk,'model':model,'service':service,'result':result,
+             'audio_sha256':audio_hash, 'discovery_key':discovery_key, 'protocol_sha256':digest(protocol),
+             'configured_service':m['config']['asr_service']}
+    return {'source_id':source_id,'chunk':chunk,'model':model,'result':result,
             'wav':str(sample_wav),'complete':True,'recovery_evidence':proof}
 
 def adopt_json_sample(args):
@@ -1070,14 +1081,16 @@ def adopt_json_sample(args):
             sample=sample if sample and sample.get('complete') else restored
         if not sample or not sample.get('complete'):
             raise ValueError('Adoption requires a completed JSON sample')
-        if sample.get('recovery_evidence') and sample['recovery_evidence']['protocol_sha256'] != digest(protocol):
-            raise ValueError('The recovered sample is bound to a different verified stream protocol')
+        proof=sample.get('recovery_evidence')
+        if proof and (proof['protocol_sha256'] != digest(protocol)
+                      or proof['configured_service'] != m['config']['asr_service']):
+            raise ValueError('The recovered sample is bound to a different protocol or service configuration')
         key=asr.chunk_key(sample['source_id'],sample['chunk'],sample['model'],protocol)
         chunk=sample['chunk']; segment={'id':key,'source_id':sample['source_id'],'start':chunk['start'],'end':chunk['end'],'core_start':chunk['core_start'],'core_end':chunk['core_end'],'text':sample['result']['text'],'precision':'chunk','overlap_policy':'preserved; boundary repetitions not deleted'}
         entry=m['transcription'].setdefault(sample['source_id'],{'status':'pending','segments':[]})
         existing=next((s for s in entry['segments'] if s['id']==key),None)
         cached=state.get(key)
-        if sample.get('recovery_evidence') and (existing and existing!=segment or
+        if proof and (existing and existing!=segment or
                 cached and cached['status']=='success' and cached['payload']!=segment):
             raise ValueError('Recovery conflicts with an existing successful ASR result')
         if not cached or cached['status']!='success' or cached['payload']!=segment:

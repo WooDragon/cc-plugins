@@ -54,7 +54,7 @@ vlog_daily_index.py continue-day --state LOCAL_STATE --gps GPS_JSON
 
 常规有声模式的 ASR 协议JSON终止条件必须来自真实完整响应：可以是`terminal_field/terminal_value`或明确的`final_event`，`text_field`必须存在于终止负载，`precision`为`chunk`或验证过的服务片段精度。支持`text/event-stream`（httpx-sse）和`application/x-ndjson`（HTTPX逐行+标准JSON解码）；完整响应不以EOF单独判成功。发现样本保存流事件与终止证据。配置错误不重试；未知状态全局gate持久阻断。显式恢复必须有旧任务已结束/服务恢复证据。全静音模式不创建或解释此协议。
 
-`asr-json-sample`显式发送`stream=false`。它读取完整HTTP响应，支持单对象`application/json`，以及恰好一行完整结果对象的`application/x-ndjson`或`application/ndjson`。非流式NDJSON须提供`text`、`segments`、`language`、`generation_tokens`及`total_time`；流式增量、流式终止记录或多条对象均不能作为完整结果。`stream=true`仍按验证过的流式协议从首条记录读到明确终止和EOF。
+`asr-json-sample`显式发送`stream=false`，按来源身份和片段保存本地WAV。它读取完整HTTP 200响应，支持单对象`application/json`，以及恰好一行完整结果对象的`application/x-ndjson`或`application/ndjson`。非流式NDJSON须提供`text`、`segments`、`language`、`generation_tokens`及`total_time`；流式增量、流式终止记录或多条对象均不能作为完整结果。`stream=true`仍按验证过的流式协议从首条记录读到明确终止和EOF。
 
 已实测一种非diarize流式协议：`terminal_field=is_final`、`terminal_value=true`、`text_field=text`、`text_mode=deltas_before_final`、`precision=chunk`。末条text为空但is_final=true，全文来自此前增量，完整读至结束再提交；增量start/end未表现为可靠音频词时码。核实终止后用`adopt-json-sample --protocol FILE --reason EVIDENCE`导入成功缓存。此前误将完整非流式NDJSON交给流式解析器的旧运行，按[恢复](recovery.md#复用曾被旧解析器拒绝的非流式样本)处理。
 

@@ -30,10 +30,10 @@
 
 ## 复用曾被旧解析器拒绝的非流式样本
 
-旧版本在`asr-json-sample`明确请求`stream=false`时，会把一个完整的NDJSON对象当作流，留下`state/asr-json-sample.json`及`Stream ended without verified final event`。只有外部证据确认服务端完成，且同一个state已有同一首短段的`audio --discover --chunks 1 --source-id CAMERA_ID`原始响应并核实终止及EOF后，才能用下列入口恢复。`RAW_SHA256`是核实当时记录的原非流式样本文件SHA-256，`--reason`记录原请求完成和流式核对的依据。
+旧版本在`asr-json-sample`明确请求`stream=false`时，会把一个完整的NDJSON对象当作流，留下`state/asr-json-sample.json`及`Stream ended without verified final event`。只有外部证据确认服务端完成，且同一个state随后保存了同一首短段的`audio --discover --chunks 1 --source-id CAMERA_ID`原始响应并核实终止及EOF，才能用下列入口恢复。`RAW_SHA256`是核实当时记录的原非流式样本文件SHA-256。`--reason`引用原请求记录，说明当时的来源、服务、非流式结果如何确认，以及流式终止与EOF的核对依据。旧文件本身没有请求的服务地址或HTTP状态字段，恢复记录中的`configured_service`来自当前运行配置。
 
 ```text
 vlog_daily_index.py adopt-json-sample --state LOCAL_STATE --source-id CAMERA_ID --protocol VERIFIED_PROTOCOL_JSON --reason VERIFIED_REQUEST_AND_TERMINAL_EVIDENCE --recover-raw-sha256 RAW_SHA256
 ```
 
-命令核对原文件摘要和完整单对象、当前来源首段与模型对应的SQLite发现记录、流式原始响应、两个已登记的本地上传WAV字节摘要，以及按该协议解析后的完整非空转写。匹配后写入原成功缓存并保存证据摘要，原响应文件保持原样。该命令无需重新提取或提交音频，也不改变服务gate。只有获得原服务任务已结束的证据后，才可沿用`audio --acknowledge`恢复新请求。任一证据缺失或不一致时保留原始资料并停止采纳。
+命令核对原文件摘要和完整单对象、当前来源首段与模型对应的SQLite发现记录、流式原始响应、两个已登记的本地上传WAV字节摘要，以及按该协议解析后的完整非空转写。文件时间必须符合原非流式WAV、原非流式响应、流式WAV、流式响应的生成次序，拒绝后来覆盖过的旧共享WAV。匹配后写入原成功缓存并保存证据摘要，原响应文件保持原样。该命令无需重新提取或提交音频，也不改变服务gate。只有获得原服务任务已结束的证据后，才可沿用`audio --acknowledge`恢复新请求。任一证据缺失或不一致时保留原始资料并停止采纳。
