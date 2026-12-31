@@ -41,6 +41,11 @@ class BookkeepingTests(unittest.TestCase):
         again = d.make_plan(self.root, self.index, [{'before': None, 'after': self.row}])
         self.assertEqual(again['affected_rows'], 0)
 
+    @unittest.skipUnless(os.name == 'posix', 'POSIX permission bits are not meaningful on Windows')
+    def test_published_index_is_world_readable(self):
+        d.apply_plan(d.make_plan(self.root, self.index, [{'before': None, 'after': self.row}]))
+        self.assertEqual(self.index.stat().st_mode & 0o777, 0o644)
+
     def test_published_csv_can_be_read_without_tool_specific_metadata(self):
         subtitle = self.root / '字幕,中文.SRT'
         subtitle.write_text('synthetic subtitle', encoding='utf-8')
