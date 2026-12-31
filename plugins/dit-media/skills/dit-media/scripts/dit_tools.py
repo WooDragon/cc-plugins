@@ -358,6 +358,7 @@ def apply_plan(plan):
         require(read_csv(temp.read_bytes()) == rows, 'CSV roundtrip failed')
         validate_rows(root, rows, touched, plan.get('separator'))
         require(index.read_bytes() == raw, 'Concurrent change detected; index not overwritten')
+        os.chmod(temp, 0o644)  # mkstemp creates 0600; the published index must stay readable by other share accounts.
         os.replace(temp, index)
         require(index.read_bytes() == result, 'Published index changed unexpectedly')
         return {'affected_rows': len(touched), 'total_rows': len(rows)}

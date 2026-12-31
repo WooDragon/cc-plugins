@@ -140,7 +140,7 @@
     {
       "name": "dit-media",
       "description": "Camera media archiving and DIT with XMP photo selection, verified transfer receipts, same-volume relocation and source-adjacent CSV indexes",
-      "version": "0.4.2",
+      "version": "0.4.3",
       "author": {
         "name": "WooDragon"
       },
