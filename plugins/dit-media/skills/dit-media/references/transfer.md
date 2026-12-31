@@ -81,7 +81,7 @@ find <显式对象路径...> -maxdepth 0 -exec stat -c '%A %u %n' {} +      # Li
 ### 修正路径
 
 - 归位后、索引发布前发现 POSIX 写入的媒体文件模式不符：停止 `index-plan` 及之后的步骤；由 POSIX 主机 chmod；用同一归位计划和新的 `--out` 重跑 `relocate-apply`，生成新回执；之后 `index-plan`、`cleanup-plan` 与 `archives.json` 改指新回执。不得沿用旧回执，也不得以 FastCopy 或 shasum 日志替代 `verify-transfer` 回执。`--out` 必须是素材库外尚不存在的新路径。重跑会完整重读文件并校验摘要，耗时随批量增长。
-- 索引发布后发现不符：不重跑 `index-plan` 或 `index-apply`。新增行的重跑是空操作；更新行的原计划会因 before 行已变而失败。按「索引的模式」一节处理。
+- 索引文件不符：不重跑 `index-plan` 或 `index-apply`。新增行的重跑是空操作；更新行用原变更清单重跑 `index-plan` 会因 before 行已变而失败。按「索引的模式」一节处理。发现媒体不符时不适用本条，仍须重做回执（见上文修正路径）。
 
 ### 可见性确认
 
