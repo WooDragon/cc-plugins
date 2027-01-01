@@ -32,13 +32,16 @@ DIT仅支持原十列UTF-8 BOM CSV：`路径,原名,来源,大小,SHA256,校验,
 python scripts/query_index.py refresh --config LOCAL_CONFIG.json --db LOCAL_CACHE.duckdb
 python scripts/query_index.py search --db LOCAL_CACHE.duckdb 瀑布
 python scripts/query_index.py search --db LOCAL_CACHE.duckdb --kind transcript 河流
+python scripts/query_index.py search --db LOCAL_CACHE.duckdb --kind utterance 河流
 python scripts/query_index.py search --db LOCAL_CACHE.duckdb --kind media --status 已移除
 python scripts/query_index.py status --db LOCAL_CACHE.duckdb
 ```
 
-`search`支持一个连续关键词（大小写不敏感的字面子串），以及`--kind media|event|interest_point|transcript`、`--library 绝对库根`、`--path 相对路径片段`、`--status DIT或分析状态`、`--date YYYY-MM-DD`、`--limit 1..10000`。默认最多50条。未分析DIT没有分析日期，不会被分析日期筛选命中；需要按日期找这类素材时用库原路径约定筛选。不是语义搜索，关键词相近不保证命中。
+`search`支持一个连续关键词（大小写不敏感的字面子串），以及`--kind media|event|interest_point|transcript|utterance|visual_change`、`--library 绝对库根`、`--path 相对路径片段`、`--status DIT或分析状态`、`--date YYYY-MM-DD`、`--limit 1..10000`。默认最多50条。未分析DIT没有分析日期，不会被分析日期筛选命中；需要按日期找这类素材时用库原路径约定筛选。不是语义搜索，关键词相近不保证命中。
 
 结果包含近源`publication`（正式三成果目录）、`dit_index`（CSV路径）、两者各自的最后成功读取时间，以及当前库根下的`original_path`、`relative_path`、文件内`start_s/end_s`、原`precision`与`evidence`、结构化`geography`及其候选/置信度/依据。事件每个clip单独返回，可跨文件；不能把多个clip视为一个连续区间。chunk转写仍为原片段范围，不能当词时码。纯DIT仅有素材记录，时码和分析证据为空。已移除行保留历史信息且`original_path=null`，不提供可打开媒体。
+
+普通搜索和 `--kind transcript` 返回匹配句，已由命中句覆盖的同发布父块会省略，其余父块继续按原文查询。`--kind utterance` 仅查句。关键词按每条句的正文匹配。句结果为 `kind=utterance`，含 `utterance_id`、`parent_id` 和可用的 `parent_ids`，通过 `precision` 区分已映射句时码 `service_segment` 和整父块范围 `chunk`。粗句的可选 `anchors` 仅提供部分文字的复听位置。`review_reasons`、`text_status` 和异文的父证据用于回源复核。旧日没有 `utterances` 时仍可搜索原父块。
 
 路径只按“正式发布日目录＋sources.relative_path”在库根内精确联接DIT当前路径，兼容schema 1在Windows生成的反斜杠相对路径，校验后规范为`/`；DIT路径仍须POSIX格式。忽略分析中历史绝对`path`；不按basename或未知SHA猜合并。所有本地ID仅在发布位置内有效，返回的run/revision只用于溯源。未匹配DIT的分析来源与未分析DIT均保留。CLI不会探测原视频是否在线，`original_path`是索引定位而非已验证可访问承诺。
 
@@ -62,6 +65,7 @@ python scripts/query_index.py status --db LOCAL_CACHE.duckdb
 | `events` | 发布位置内的一条事件或兴趣点 | scope、finding_id、kind、title、reason、geography、data、stale |
 | `segments` | 一个事件/兴趣点的独立clip | kind、title、original_path、start_s、end_s、precision、evidence、geography、stale |
 | `transcriptions` | 原始转写segment | text、original_path、start_s、end_s、precision、evidence、data、stale |
+| `utterances` | 一句附父转写证据的音频记录 | utterance_id、parent_id、source_id、text、original_path、start_s、end_s、precision、data |
 
 `dit_data/source_data/data/geography/evidence`是原结构的JSON文本，可在DuckDB中解析；CLI将命中结果的evidence/geography解码为JSON。`snapshots`记录每个输入的最后成功读取及错误。不要修改缓存表或依赖内部行号作为永久素材ID。未知缓存schema需使用新数据库重建；不自动迁移缓存。直接查询API见[DuckDB Python DB API](https://duckdb.org/docs/stable/clients/python/dbapi)。
 

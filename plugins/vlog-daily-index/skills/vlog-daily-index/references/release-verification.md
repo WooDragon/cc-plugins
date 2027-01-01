@@ -21,6 +21,10 @@ python tools/verify_release.py --archive SKILL_ZIP --output LOCAL_VERIFICATION -
 
 硬件基准另用固定工具处理受控小样，核对物理设备、PTS、像素等价与持续队列吞吐。基准结果和用户运行证据不进入公共发行；不能根据总体GPU利用率、短样本或某台机器的速度推断任意设备、ASR/模型或整日端到端性能。详见[并发约定](concurrency.md)。
 
+## 0.9.0 中文句级对齐
+
+回归覆盖完整 NDJSON、双空时间端点回退、上传后断流或超时、重复句与跨块父证据、旧转写检索、正式三成果回读和 DuckDB 重开。真实服务验收时，先记录独立的听辨区间及原文，再核对源轴的边界误差、词句异文和重叠归属。旧快路、对齐请求、缓存重跑的耗时分别记录。只补齐已审查的少量旧窗，核对原文和父证据 ID 后再扩大范围。
+
 ## 能力与限制
 
 - 已验证运行环境为Windows、Python 3.12及[安装说明](setup.md)指定FFmpeg组合；其他平台和其他Agent宿主未实测。Windows + Codex已端到端验证。Claude Code侧只核对了插件清单与agent frontmatter结构，插件加载、agent解析与完整流水线均未实测。语义阶段要求宿主原生Agent工具及相应模型可用，Python工具不会自动调用模型。
