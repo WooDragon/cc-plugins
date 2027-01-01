@@ -1,5 +1,6 @@
 """Regression coverage for the independent forced-alignment queue and sample clock."""
 import copy
+from concurrent.futures import ThreadPoolExecutor
 from email import policy
 from email.parser import BytesParser
 import json
@@ -8,6 +9,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+import wave
 
 import httpx
 
@@ -197,6 +199,28 @@ class AlignmentFlow(unittest.TestCase):
             clock={}
             self.assertTrue(media.cut_audio_blocks(blocks,0.25,1.75,root/'chunk.wav',audio_clock=clock))
             self.assertEqual(clock,{})
+
+    @unittest.skipUnless(os.environ.get('VLOG_TEST_FFMPEG') and os.environ.get('VLOG_TEST_FFPROBE'),
+                         'requires fixed FFmpeg tools for the synthetic timestamp test')
+    def test_audio_clock_keeps_video_pts_and_pcm_across_three_parallel_jobs(self):
+        ffmpeg=os.environ['VLOG_TEST_FFMPEG']; ffprobe=os.environ['VLOG_TEST_FFPROBE']
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder); video=root/'OA5P.mp4'
+            media.command([ffmpeg,'-hide_banner','-loglevel','error','-f','lavfi','-i','testsrc2=s=320x240:d=45:r=24',
+                           '-f','lavfi','-i','sine=frequency=400:sample_rate=48000:duration=45',
+                           '-c:a','aac','-c:v','mpeg4',video])
+            source=media.probe(video,ffprobe,root); block=source['blocks'][0]
+            def extract(i,trace=True):
+                wav=root/f'{i}.wav'; clock={}
+                frames=media.extract_block(ffmpeg,source,block,root/f'frames-{i}',{'backend':'cpu','adapter':None},
+                                           audio_output=wav,**({'audio_clock':clock} if trace else {}))
+                with wave.open(str(wav),'rb') as pcm: samples=pcm.readframes(pcm.getnframes())
+                return [frame['pts'] for frame in frames],samples,clock
+            baseline=extract(0,trace=False)
+            with ThreadPoolExecutor(max_workers=3) as executor:
+                for pts,samples,clock in executor.map(extract,range(1,4)):
+                    self.assertEqual((pts,samples),baseline[:2])
+                    self.assertEqual((clock['start_sample'],clock['sample_count']),(0,45*media.AUDIO_RATE))
 
 
 if __name__=='__main__': unittest.main()

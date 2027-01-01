@@ -219,7 +219,7 @@ def extract_block(ffmpeg, source, block, output_dir, candidate, audio_output=Non
     if diagnostics: Path(diagnostics).write_text(result.stderr,encoding='utf-8')
     if audio_output and not valid_audio(audio_output,block['end']-block['start']): raise RuntimeError('Incomplete combined WAV output')
     if audio_output and audio_clock is not None:
-        audio_clock.update(decoded_audio_clock(source,audio_output,result.stderr))
+        audio_clock.update(decoded_audio_clock(source,audio_output,result.stdout))
     logged=re.findall(r'Parsed_showinfo_(\d+)[^\n]*\bn:\s*\d+[^\n]*pts_time:([\d.eE+-]+)',result.stderr)
     decoded=[float(t) for index,t in logged if index=='0'] if coalesce_requests else []
     pts=[float(t) for index,t in logged if not coalesce_requests or index!='0']
@@ -425,21 +425,27 @@ def benchmark_summary(output_dir):
     return {'summary_json':str(output/'benchmark-summary.json'),'summary_markdown':str(output/'benchmark-summary.md'),'profiles':profiles,'verified_frame_pairs':len(comparisons)}
 
 AUDIO_RATE=16000
-AUDIO_CLOCK_FILTER='aresample=16000,asettb=1/16000,ashowinfo,asetpts=PTS-STARTPTS'
-AUDIO_FRAME=re.compile(r'(?:Parsed_)?ashowinfo[^\n]*\bpts:\s*(-?\d+)\b[^\n]*\brate:16000\b[^\n]*\bnb_samples:\s*(\d+)')
+AUDIO_SAMPLE_COUNT='lavfi.astats.Overall.Number_of_samples'
+# Only this process's audio metadata goes to stdout. Video PTS evidence remains on stderr
+# even when audio and video filters log from separate threads.
+AUDIO_CLOCK_FILTER=('aresample=16000,asettb=1/16000,'
+                    'astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=Number_of_samples,'
+                    f"ametadata=mode=print:key={AUDIO_SAMPLE_COUNT}:file='pipe\\:1':direct=1,asetpts=PTS-STARTPTS")
+AUDIO_FRAME=re.compile(r'^frame:(\d+)\s+pts:\s*(-?\d+)\s+pts_time:\S+\s*\n'
+                       +re.escape(AUDIO_SAMPLE_COUNT)+r'=(\d+)\.0+\s*$',re.MULTILINE)
 
 
-def decoded_audio_clock(source,wav_path,stderr):
+def decoded_audio_clock(source,wav_path,clock_output):
     """Prove a continuous placement of the samples before resetting the WAV clock."""
     streams=source.get('probe',{}).get('streams',[])
     audio=next((s for s in streams if s.get('codec_type')=='audio'),{})
     video=next((s for s in streams if s.get('codec_type')=='video'),{})
     first=None; sample_count=0
-    for match in AUDIO_FRAME.finditer(stderr):
-        pts,count=map(int,match.groups())
+    for index,match in enumerate(AUDIO_FRAME.finditer(clock_output)):
+        frame,pts,count=map(int,match.groups())
         if first is None: first=pts
         # Resampling can round by one sample; a real PTS gap is not a linear WAV clock.
-        if abs(pts-(first+sample_count))>1 or count<=0: return {}
+        if frame!=index or abs(pts-(first+sample_count))>1 or count<=0: return {}
         sample_count+=count
     try: video_origin=float(video['start_time'])
     except (KeyError,TypeError,ValueError): return {}
@@ -455,12 +461,12 @@ def extract_audio(ffmpeg, source, start, end, output, *, audio_clock=None):
     # decode/output copy is created; this avoids sparse SMB reads for audio-only maps.
     clock_args=['-copyts'] if audio_clock is not None else []
     filters=['-af',AUDIO_CLOCK_FILTER] if audio_clock is not None else []
-    result=command([ffmpeg,'-hide_banner','-loglevel','info' if clock_args else 'error',*clock_args,
+    result=command([ffmpeg,'-hide_banner','-loglevel','error',*clock_args,
                     '-ss',start,'-t',end-start,'-i',source['path'],'-map','0:a:0',*filters,
                     '-ac','1','-ar','16000','-c:a','pcm_s16le','-y',output,
                     '-map','0:v:0','-c:v','copy','-an','-f','null',os.devnull])
     if not valid_audio(output,end-start): raise RuntimeError('Incomplete or invalid WAV output')
-    if audio_clock is not None: audio_clock.update(decoded_audio_clock(source,output,result.stderr))
+    if audio_clock is not None: audio_clock.update(decoded_audio_clock(source,output,result.stdout))
 
 def valid_audio(path,duration):
     try:
