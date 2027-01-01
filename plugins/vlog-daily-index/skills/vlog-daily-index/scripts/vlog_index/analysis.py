@@ -425,15 +425,19 @@ def validate_daily(value,manifest,validated_results):
     validate_change_dispositions(parsed,manifest,evidence)
     return parsed
 
-def source_display(source):
-    """Use the probed video stream already selected by the media pipeline."""
-    from .media import parse_rate
-
+def probed_video_stream(source):
     probe = source.get('probe')
     streams = probe.get('streams') if isinstance(probe, dict) else None
     if not isinstance(streams, list):
         return None
-    video = next((s for s in streams if isinstance(s, dict) and s.get('codec_type') == 'video'), None)
+    return next((s for s in streams if isinstance(s, dict) and s.get('codec_type') == 'video'), None)
+
+
+def source_display(source):
+    """Use the probed video stream already selected by the media pipeline."""
+    from .media import parse_rate
+
+    video = probed_video_stream(source)
     if video is None:
         return None
     width, height = video.get('width'), video.get('height')
@@ -466,9 +470,24 @@ def source_display(source):
     return display
 
 
+def screening_source_origin(source):
+    origin = source.get('start_pts')
+    if origin is not None:
+        if type(origin) not in (int, float) or not math.isfinite(origin):
+            raise ValueError('Invalid registered screening source clock')
+        return origin
+    start_time = (probed_video_stream(source) or {}).get('start_time')
+    try:
+        origin = float(start_time) if type(start_time) in (int, float, str) else None
+    except (ValueError, OverflowError):
+        return None
+    return origin if origin is not None and math.isfinite(origin) else None
+
+
 def make_packages(source,frames,transcripts,output_dir,gps=None,size=10,visual_mode=None,review_request=None):
     output_dir=Path(output_dir); packages=[]
     display = source_display(source)
+    origin = screening_source_origin(source) if frames else None
     result_schema = initial_result_schema() if frames else None
     for start in range(0,len(frames),size):
         core=frames[start:start+size]
@@ -485,6 +504,8 @@ def make_packages(source,frames,transcripts,output_dir,gps=None,size=10,visual_m
         payload['instructions'] += ' ' + SCREENING_INSTRUCTIONS
         if display is not None:
             source_context['display'] = display
+        if origin is not None:
+            source_context['start_pts'] = origin
         if 'fps' in source:source_context['fps']=source['fps']
         if visual_mode:
             payload['visual_package_mode']=visual_mode
@@ -575,11 +596,21 @@ def validate_result(package,result):
 
 def screening_frame_matches_source(frame, source):
     time, pts, duration = frame.get('time'), frame.get('pts'), source.get('duration')
-    return (
+    valid_frame = (
         frame.get('source_id') == source['id'] and frame.get('precision') == 'decoded_frame_pts'
         and all(type(value) in (int, float) and math.isfinite(value) for value in (time, pts, duration))
         and 0 <= time < duration
     )
+    if not valid_frame:
+        return False
+    origin = screening_source_origin(source)
+    if origin is None:
+        return True  # Historical source records may lack a registered clock.
+    expected_pts = time + origin
+    if not math.isfinite(expected_pts):
+        return False
+    # Keep this tolerance aligned with the published screening consumers.
+    return abs(pts - expected_pts) <= max(1e-9, 4 * max(math.ulp(pts), math.ulp(expected_pts)))
 
 
 def validate_screening(package, rows, all_frames):

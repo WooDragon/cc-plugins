@@ -1,5 +1,6 @@
 """Visual screening contracts using synthetic evidence and the real import/render paths."""
 import copy
+import math
 from pathlib import Path
 import tempfile
 import unittest
@@ -23,6 +24,7 @@ class ScreeningTests(unittest.TestCase):
         self.source = {
             'id': 'camera', 'path': 'vertical.mp4', 'relative_path': 'vertical.mp4',
             'status': 'ready', 'role': 'camera', 'duration': 20, 'metadata': {},
+            'start_pts': 0.123,
             'probe': {'streams': [{'codec_type': 'audio'}, self.video]},
             'sample_times': [0, 10],
         }
@@ -61,6 +63,7 @@ class ScreeningTests(unittest.TestCase):
             'playback_fps': 30000/1001, 'playback_fps_basis': 'avg_frame_rate',
         })
         self.assertNotIn('display', self.source)
+        self.assertEqual(self.task['source']['start_pts'], self.source['start_pts'])
 
     def test_display_rate_fallback_and_missing_or_untrusted_rotation(self):
         self.video.pop('side_data_list')
@@ -131,6 +134,26 @@ class ScreeningTests(unittest.TestCase):
             result = {**self.result(task), 'screening': [self.label()]}
             with self.subTest(frame_change=frame_change), self.assertRaisesRegex(ValueError, 'valid source PTS'):
                 analysis.validate_result(task, result)
+
+    def test_screening_requires_a_consistent_clock_when_source_has_an_origin(self):
+        task = copy.deepcopy(self.task)
+        frame = task['frames'][1]
+        result = {**self.result(task), 'screening': [self.label()]}
+        frame['pts'] += 0.5e-9
+        analysis.validate_result(task, result)
+        frame['pts'] += 5e-9
+        with self.assertRaisesRegex(ValueError, 'valid source PTS'):
+            analysis.validate_result(task, result)
+        task['source'].pop('start_pts')
+        analysis.validate_result(task, result)
+
+        source = {key: value for key, value in self.source.items() if key != 'start_pts'}
+        self.video['start_time'] = '0.123'
+        self.assertFalse(analysis.screening_frame_matches_source(frame, source))
+        source['start_pts'] = float(2**32)
+        expected = frame['time'] + source['start_pts']
+        self.assertTrue(analysis.screening_frame_matches_source({**frame, 'pts': expected + 2 * math.ulp(expected)}, source))
+        self.assertFalse(analysis.screening_frame_matches_source({**frame, 'pts': expected + 8 * math.ulp(expected)}, source))
 
     def test_same_kind_can_cite_multiple_objects_but_not_contradict_absence(self):
         result = {**self.result(), 'screening': [self.label(), self.label(visible_text='西门'), self.label()]}
