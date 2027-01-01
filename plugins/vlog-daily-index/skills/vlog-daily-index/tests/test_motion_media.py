@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from vlog_index import media, motion_media
+from vlog_index import media
 
 
 FFMPEG = os.environ.get('VLOG_TEST_FFMPEG') or shutil.which('ffmpeg')
@@ -47,12 +47,22 @@ class MotionBranchTests(unittest.TestCase):
                              [4, 4, 2, 2, 3, 3])
             self.assertEqual(raw.stat().st_size, 14400 * len(seconds))
 
-            select, _, *clock = motion_media.plan(source, block)
-            with patch.object(motion_media, 'plan', return_value=(select, 'invalid_motion_filter', *clock)):
-                recovered = media.extract_block(FFMPEG, source, block, root / 'recovered', CPU,
+            recovered_dir = root / 'recovered'
+            extra_frame = recovered_dir / '9999.jpg'
+            run = media.command
+
+            def run_with_extra_frame(argv):
+                result = run(argv)
+                if '-filter_complex' in argv:
+                    extra_frame.write_bytes(b'incomplete')
+                return result
+
+            with patch.object(media, 'command', side_effect=run_with_extra_frame):
+                recovered = media.extract_block(FFMPEG, source, block, recovered_dir, CPU,
                                                 audio_output=root / 'recovered.wav', motion_output=raw)
             self.assertEqual([row['pts'] for row in first], [row['pts'] for row in recovered])
             self.assertEqual((root / 'baseline.wav').read_bytes(), (root / 'recovered.wav').read_bytes())
+            self.assertFalse(extra_frame.exists())
             self.assertFalse(raw.exists())
             self.assertFalse(raw.with_suffix('.json').exists())
 

@@ -198,6 +198,7 @@ def extract_block(ffmpeg, source, block, output_dir, candidate, audio_output=Non
     if motion_output is not None:
         motion_output = Path(motion_output)
         motion_media.remove_artifacts(motion_output)
+        existing_images = set(Path(output_dir).glob('*.jpg'))
         try:
             motion_plan = motion_media.plan(source, block)
             motion_output.parent.mkdir(parents=True, exist_ok=True)
@@ -205,6 +206,9 @@ def extract_block(ffmpeg, source, block, output_dir, candidate, audio_output=Non
         except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
             # Motion is optional. Recover the ordinary evidence if the combined graph fails.
             motion_media.remove_artifacts(motion_output)
+            for path in set(Path(output_dir).glob('*.jpg')) - existing_images:
+                if path.stem.isdecimal():
+                    path.unlink(missing_ok=True)
     return _extract_block(*args)
 
 
