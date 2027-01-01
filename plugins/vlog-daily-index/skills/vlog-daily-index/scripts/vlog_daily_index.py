@@ -791,9 +791,13 @@ def audio(args):
                 clock={}
                 media.extract_audio(m['config']['ffmpeg'],source,chunk['start'],chunk['end'],wav,
                                     **({'audio_clock':clock} if capture_clock else {}))
+                signature={}
+                if capture_clock:
+                    if not media.unchanged(source): raise ValueError('Source changed during audio extraction')
+                    signature={'capture_upload':True,'expected_wav_sha256':store.file_hash(wav)}
                 m['temporary_artifacts']+=list(map(str,(wav,raw))); save(m)
                 state.put(key,'asr','running',chunk)
-                try: result=client.transcribe(wav,raw,discover=args.discover,**({'capture_upload':True} if capture_clock else {}))
+                try: result=client.transcribe(wav,raw,discover=args.discover,**signature)
                 except Exception as e:
                     state.put(key,'asr','unknown' if isinstance(e,asr.UnknownServerState) else 'failed',{'error':str(e)}); entry['status']='paused'; save(m); raise
                 if args.discover: state.put(key,'asr','protocol_pending',result); return result
@@ -1081,13 +1085,17 @@ def asr_json_sample(args):
     raw=Path(m['state_dir'])/'asr-json-sample.json'
     capture_clock=m['config'].get('align_asr',False)
     clock={}
-    if not media.valid_audio(wav,chunk['end']-chunk['start']):
+    if capture_clock or not media.valid_audio(wav,chunk['end']-chunk['start']):
         media.extract_audio(m['config']['ffmpeg'],source,chunk['start'],chunk['end'],wav,
                             **({'audio_clock':clock} if capture_clock else {}))
+    signature={}
+    if capture_clock:
+        if not media.unchanged(source): raise ValueError('Source changed during ASR sample extraction')
+        signature={'capture_upload':True,'expected_wav_sha256':store.file_hash(wav)}
     if str(wav) not in m['temporary_artifacts']: m['temporary_artifacts'].append(str(wav))
     save(m)
     client=asr.ASRClient(m['config']['asr_service'],model=m['config']['asr_model']); client.preflight()
-    result=client.transcribe(wav,raw,stream=False,**({'capture_upload':True} if capture_clock else {}))
+    result=client.transcribe(wav,raw,stream=False,**signature)
     m['asr_json_sample']={'source_id':source['id'],'chunk':chunk,'model':m['config']['asr_model'],'service':m['config']['asr_service'],'result':result,'wav':str(wav),'complete':True}
     if clock: m['asr_json_sample']['audio_clock']=clock
     save(m)

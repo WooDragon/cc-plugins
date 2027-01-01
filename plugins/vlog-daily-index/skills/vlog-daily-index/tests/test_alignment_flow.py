@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import httpx
 
-from test_reliability import PROTOCOL, wav_file
+from test_reliability import PROTOCOL, cli, wav_file
 from vlog_index import alignment, asr, media, store
 
 
@@ -137,6 +137,49 @@ class AlignmentFlow(unittest.TestCase):
             self.assertEqual(result['coarse_utterances'],1)
             self.assertEqual(manifest['utterances']['s'][0]['review_reasons'],
                              ['original_wav_or_source_clock_unavailable'])
+
+    def test_changed_receipt_cannot_reuse_prior_times_and_rejected_window_does_not_stop_next(self):
+        with tempfile.TemporaryDirectory() as folder,patch.dict(os.environ,{'LOCALAPPDATA':folder}):
+            manifest,_=self.fixture(Path(folder),2)
+            posted=[]
+            def respond(request):
+                if request.method=='GET': return httpx.Response(200,json={'data':[]})
+                posted.append(request.url.path)
+                return httpx.Response(422,json={'detail':'first window rejected'}) if len(posted)==1 else ndjson(answer())
+            with with_transport(httpx.MockTransport(respond)):
+                first=alignment.run(manifest)
+                self.assertEqual((first['requests'],first['precise_utterances'],first['coarse_utterances']),(2,1,1))
+                manifest['asr_uploads']['w1']['wav_sha256']='f'*64
+                second=alignment.run(manifest,parent_ids=['w1'])
+            self.assertEqual(second['requests'],0)
+            self.assertEqual((second['precise_utterances'],second['coarse_utterances']),(0,2))
+            self.assertTrue(all(row['precision']=='chunk' for row in manifest['utterances']['s']))
+
+    def test_prepared_same_length_wav_replacement_loses_clock_and_cannot_upload(self):
+        with tempfile.TemporaryDirectory() as folder,patch.dict(os.environ,{'LOCALAPPDATA':folder}):
+            root=Path(folder); manifest,parents=self.fixture(root)
+            wav=root/'temp'/'w0.wav'; parent=parents[0]
+            manifest['asr_prepared_clocks']={'w0':{'wav_sha256':store.file_hash(wav),'clock':{}}}
+            self.assertTrue(cli.ready_asr_wav(manifest,'w0',wav,parent))
+            wav_file(wav,1,value=1234)
+            self.assertFalse(cli.ready_asr_wav(manifest,'w0',wav,parent))
+            with with_transport(httpx.MockTransport(lambda request: self.fail('unexpected POST'))):
+                client=asr.ASRClient('http://asr.invalid')
+                with self.assertRaisesRegex(ValueError,'changed before upload'):
+                    client.transcribe(wav,root/'asr.json',**cli.transcribe_options(manifest,'w0'))
+                self.assertFalse(client.gate.exists())
+                client.client.close()
+
+    def test_legacy_non_common_origin_is_ineligible_for_reacquisition(self):
+        with tempfile.TemporaryDirectory() as folder:
+            manifest,_=self.fixture(Path(folder))
+            manifest.pop('asr_uploads')
+            manifest['sources'][0]['probe']={'format':{'start_time':'0.0'},'streams':[
+                {'codec_type':'audio','start_time':'0.0'},{'codec_type':'video','start_time':'0.24'}]}
+            with patch.object(media,'extract_audio',side_effect=AssertionError('unexpected source read')):
+                result=alignment.run(manifest,parent_ids=['w0'],reacquire=True)
+            self.assertEqual(result['requests'],0)
+            self.assertEqual(manifest['utterances']['s'][0]['review_reasons'],['source_reacquisition_unverified'])
 
     def test_cross_block_clock_uses_actual_placement_and_refuses_gaps(self):
         with tempfile.TemporaryDirectory() as folder:

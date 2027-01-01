@@ -11,7 +11,7 @@ import httpx
 
 from . import asr, media, store, utterances
 
-DERIVATION_VERSION='utterance-v1-zero-width-as-missing'
+DERIVATION_VERSION=getattr(utterances,'DERIVATION_VERSION',1)
 
 
 def enabled(manifest):
@@ -55,6 +55,18 @@ def _slot(manifest,parent):
     config=manifest['config']
     return store.digest({'stage':'alignment-parent','parent':parent,'model':asr.ALIGNMENT_MODEL,
                          'contract':asr.ALIGNMENT_VERSION,'service':config['asr_service']})
+
+
+def _upload_binding(manifest,parent):
+    receipt=manifest.get('asr_uploads',{}).get(parent['id'])
+    return store.digest(receipt) if receipt is not None else None
+
+
+def _cached_result(manifest,state,parent):
+    cached=state.get(_slot(manifest,parent))
+    if not cached or cached['status']!='success': return {}
+    payload=cached['payload']
+    return payload if payload.get('upload_binding')==_upload_binding(manifest,parent) else {}
 
 
 def _fallback(parent,reason,retryable=False):
@@ -145,8 +157,7 @@ def _apply(manifest,rows):
 
 def _finished(manifest,state):
     for _,parent in _parents(manifest):
-        cached=state.get(_slot(manifest,parent))
-        if not cached or cached['status']!='success': return False
+        if _cached_result(manifest,state,parent).get('derivation_version')!=DERIVATION_VERSION: return False
     return True
 
 
@@ -170,12 +181,10 @@ def run(manifest,*,source_ids=(),parent_ids=(),limit=None,reacquire=False,automa
     state=store.State(manifest['state_dir'])
     status='complete'; processed=0; reused=0; fallbacks=0; client=None; unavailable=False
     try:
-        from .asr import ASRClient  # resolve at execution for test transports and consistent regular ASR injection
         for source,parent in targets:
             if pause.exists(): status='paused'; break
             slot=_slot(manifest,parent)
-            cached=state.get(slot)
-            prior=cached['payload'] if cached and cached['status']=='success' else {}
+            prior=_cached_result(manifest,state,parent)
             if prior.get('derivation_version')==DERIVATION_VERSION and (automatic or not prior.get('retryable')):
                 reused+=1
                 continue
@@ -209,7 +218,7 @@ def run(manifest,*,source_ids=(),parent_ids=(),limit=None,reacquire=False,automa
                         if response.get('complete') is not True:
                             if unavailable: raise asr.AlignmentUnavailable('Aligner unavailable for this batch')
                             if client is None:
-                                client=ASRClient(manifest['config']['asr_service'],model=asr.ALIGNMENT_MODEL)
+                                client=asr.ASRClient(manifest['config']['asr_service'],model=asr.ALIGNMENT_MODEL)
                                 try: client.preflight()
                                 except (httpx.HTTPError,RuntimeError,ValueError,KeyError) as e:
                                     unavailable=True
@@ -226,15 +235,17 @@ def run(manifest,*,source_ids=(),parent_ids=(),limit=None,reacquire=False,automa
                         break
                     except (ValueError,FileNotFoundError):
                         result=_fallback(parent,'alignment_response_or_upload_invalid',True)
-            state.put(slot,'alignment','success',{**result,'derivation_version':DERIVATION_VERSION})
+            state.put(slot,'alignment','success',{**result,'derivation_version':DERIVATION_VERSION,
+                                                  'upload_binding':_upload_binding(manifest,parent)})
             processed+=1
             fallbacks+=result['outcome']=='fallback'
         affected={source['id'] for source,_ in targets}
         rows={}
         for source,parent in _parents(manifest):
             if source['id'] not in affected: continue
-            cached=state.get(_slot(manifest,parent))
-            if cached and cached['status']=='success': rows.setdefault(source['id'],[]).extend(cached['payload']['rows'])
+            cached=_cached_result(manifest,state,parent)
+            if cached.get('derivation_version')==DERIVATION_VERSION:
+                rows.setdefault(source['id'],[]).extend(cached['rows'])
         changed=_apply(manifest,{sid:utterances.reconcile_utterances(draft) for sid,draft in rows.items()})
         sentences=[row for source_rows in manifest.get('utterances',{}).values() for row in source_rows]
         result={'status':status,'processed':processed,'requests':client.alignment_requests if client else 0,'reused':reused,

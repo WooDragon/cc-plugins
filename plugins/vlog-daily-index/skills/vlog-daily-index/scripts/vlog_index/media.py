@@ -453,16 +453,10 @@ def decoded_audio_clock(source,wav_path,stderr):
 def extract_audio(ffmpeg, source, start, end, output, *, audio_clock=None):
     # Consume interleaved video packets sequentially into the null muxer. No video
     # decode/output copy is created; this avoids sparse SMB reads for audio-only maps.
-    clock_args=[]; seek=start
-    if audio_clock is not None:
-        clock_args=['-copyts']
-        # Seek on the container clock so targeted reacquisition still selects a video-relative window.
-        container_origin=source.get('probe',{}).get('format',{}).get('start_time')
-        if container_origin is not None: seek=start+source.get('start_pts',0)-float(container_origin)
-        if not math.isfinite(seek) or seek<0: raise ValueError('Cannot map selected audio window to the container clock')
+    clock_args=['-copyts'] if audio_clock is not None else []
     filters=['-af',AUDIO_CLOCK_FILTER] if audio_clock is not None else []
     result=command([ffmpeg,'-hide_banner','-loglevel','info' if clock_args else 'error',*clock_args,
-                    '-ss',seek,'-t',end-start,'-i',source['path'],'-map','0:a:0',*filters,
+                    '-ss',start,'-t',end-start,'-i',source['path'],'-map','0:a:0',*filters,
                     '-ac','1','-ar','16000','-c:a','pcm_s16le','-y',output,
                     '-map','0:v:0','-c:v','copy','-an','-f','null',os.devnull])
     if not valid_audio(output,end-start): raise RuntimeError('Incomplete or invalid WAV output')

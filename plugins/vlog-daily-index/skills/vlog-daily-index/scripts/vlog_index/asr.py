@@ -251,7 +251,8 @@ def alignment_payload(response,request_key):
             or response.get('complete') is not True or not isinstance(response.get('body_utf8'),str)
             or response.get('content_type') not in NDJSON_TYPES):
         raise InvalidAlignmentResult('Expected one complete aligner NDJSON record')
-    lines=response['body_utf8'].splitlines()
+    body=response['body_utf8'].removesuffix('\n')
+    lines=body.split('\n')
     if len(lines)!=1: raise InvalidAlignmentResult('Alignment response must contain exactly one JSON record')
     try: return json.loads(lines[0])
     except ValueError as e: raise InvalidAlignmentResult('Invalid alignment JSON') from e
