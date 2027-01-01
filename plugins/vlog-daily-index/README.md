@@ -49,7 +49,7 @@ python scripts/vlog_daily_index.py --help
 
 ## 0.10.0 全天运动区间
 
-新日可用 `init --motion-tool VP_BIN`，随现有 `continue-day` 的媒体解码测量运动，按源缓存。旧日可用 `measure-motion` 定向回填。事件索引保留技术候选、测量覆盖、缺口与末帧 PTS，便于按源时间和时长筛选并回看原片。见[全天运动区间](./skills/vlog-daily-index/references/motion.md)。
+先核实 VP 的采样输入契约，再选用 `init --motion-tool VP_BIN`，随现有 `continue-day` 的媒体解码测量运动，按源缓存。没有兼容 VP 时沿用原流程，运动覆盖保持未测。旧日可用 `measure-motion` 定向回填。事件索引保留技术候选、测量覆盖、缺口与末帧 PTS，便于按源时间和时长筛选并回看原片。见[全天运动区间](./skills/vlog-daily-index/references/motion.md)。
 
 ## 0.9.0 中文句级转写检索
 
