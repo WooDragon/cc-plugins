@@ -5,7 +5,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 from .store import dump,read,file_hash,digest,publication_snapshot,validate_published_utterances
 from .media import unchanged
-from . import analysis
+from . import analysis, motion
 
 TOOL='vlog-daily-index'; NAMES=['AI_音频转写.json','AI_事件与兴趣点.json','AI_每日索引.md']
 
@@ -28,7 +28,8 @@ def coverage(manifest):
     readable=sum(s['status']=='ready' for s in sources)
     analysis_ready=planned==len(frames)==len(analysed) and not missing and not pending and not audio_pending and not accepted
     readable_complete=analysis_ready and not unresolved
-    return {'sources':len(sources),'readable_sources':readable,'planned_frames':planned,'extracted_frames':len(frames),'analysed_frames':len(analysed),'failed_sources':failures,'missing_extraction_intervals':missing,'pending_packages':pending,'pending_audio_sources':audio_pending,'pending_supplemental':unresolved,'analysis_ready':analysis_ready,'readable_complete':readable_complete,'complete':readable_complete and not failures}
+    motion_coverage=motion.publication(manifest)
+    return {'sources':len(sources),'readable_sources':readable,'planned_frames':planned,'extracted_frames':len(frames),'analysed_frames':len(analysed),'failed_sources':failures,'missing_extraction_intervals':missing,'pending_packages':pending,'pending_audio_sources':audio_pending,'pending_supplemental':unresolved,'analysis_ready':analysis_ready,'readable_complete':readable_complete,'complete':readable_complete and not failures,**({'motion':motion_coverage['coverage']} if motion_coverage else {})}
 
 def render(manifest,results,output_dir,daily=None):
     geography=analysis.require_geography(manifest,daily)
@@ -50,8 +51,9 @@ def render(manifest,results,output_dir,daily=None):
         if correction.get('reviewer')!='ROOT' or item['title']!=correction['expected_title']: raise ValueError('ROOT text correction no longer matches the finding')
         item['reason']=correction['reason']
     index={**common,'archival_date':manifest['config'].get('date'),'timezone':manifest['config'].get('timezone','Asia/Shanghai'),'coverage':cov,'events':events,'interest_points':poi,'sources':manifest['sources'],'gps':manifest.get('gps'),'hardware':manifest.get('hardware'),'versions':manifest.get('versions',{}),'config':manifest['config'],'transcript_sha256':file_hash(output/NAMES[0]),'limitations':['10秒均匀粗扫不代表逐帧观看，可能漏掉采样间短暂事件。','未提供行程；不凭画面猜具体山名。','拍摄时间或播放速度未验证的素材只提供文件内定位；位置表示拍摄者而非远处景物。']}
-    dump(output/NAMES[1],index)
     index['source_failures']=cov['failed_sources']; index['sampling_adjustments']=manifest.get('plan_adjustments',[])
+    if 'motion' in cov:
+        index['technical_intervals']=motion.publication(manifest)['technical_intervals']
     index['evidence_frames']=[{**{k:f.get(k) for k in ('id','source_id','planned_time','time','pts','precision')},**({'planned_times':f['planned_times']} if 'planned_times' in f else {})} for f in manifest.get('frames',[])+manifest.get('supplemental_frames',[])]
     index['visual_changes']=(daily or {}).get('visual_changes') or []
     index['visual_change_dispositions']=(daily or {}).get('visual_change_dispositions') or []
@@ -71,11 +73,10 @@ def render(manifest,results,output_dir,daily=None):
     index['final_review_context']=manifest.get('final_review_context',{})
     index['limitations'][1]='行程与地图查询用于有依据的地点关联；近似地名和替代候选不等于已确认景物。'
     if manifest.get('gps_association'): index['gps_association']=manifest['gps_association']
-    dump(output/NAMES[1],index)
     status_label=f'可读素材已完成，{len(cov["failed_sources"])}项损坏未覆盖' if status=='terminal_with_gaps' else '可读素材已完成' if status=='complete' else '处理中，覆盖尚未完成'
     lines=[f'<!-- generator:{TOOL}; run_id:{manifest["run_id"]}; revision:{common["revision"]} -->',f'# 每日事件与兴趣点索引（{status_label}）','',f'归档日期：{index["archival_date"]}；显示时区：{index["timezone"]}。',f'来源 {cov["sources"]} 个（可读 {cov["readable_sources"]}）；采样计划 {cov["planned_frames"]}，已提取 {cov["extracted_frames"]}，已分析 {cov["analysed_frames"]}。','',f'原片时码为文件内位置。完整证据见 `{NAMES[1]}`。']
     if daily:
-        index['analysis_summary']=daily['summary']; index['daily_summary']=geography['data'].get('updated_summary') or daily['summary']; index['summary_evidence_ids']=daily['summary_evidence_ids']; dump(output/NAMES[1],index)
+        index['analysis_summary']=daily['summary']; index['daily_summary']=geography['data'].get('updated_summary') or daily['summary']; index['summary_evidence_ids']=daily['summary_evidence_ids']
         sentences=[s for s in re.split(r'(?<=。)',index['daily_summary']) if s]
         lines += ['','## 日摘要','']+[''.join(sentences[n:n+2])+'\n' for n in range(0,len(sentences),2)]
     if status=='terminal_with_gaps': lines += ['',f'可读素材处理完成；{len(cov["failed_sources"])}项源损坏未覆盖。该结果不代表全部{cov["sources"]}个来源均已观看。','']
@@ -131,6 +132,11 @@ def render(manifest,results,output_dir,daily=None):
     if not analysis.active_visual_changes(index):lines.append('未收录动态变化；缺少复看记录的来源表示未评估，不代表无运动。')
     lines+=['','## 缺失与限制']+[f'- {s}' for s in index['limitations']]
     lines+=[f'- 未完成图片包：{len(cov["pending_packages"])}；未完成音频来源：{len(cov["pending_audio_sources"])}；失败来源：{len(cov["failed_sources"])}。']
+    if 'motion' in cov:
+        motion_sources=cov['motion']['sources']
+        classified=sum(row['status'] in ('measured','partial') for row in motion_sources)
+        failed=sum(row['status']=='failed' for row in motion_sources)
+        lines.append(f'- {classified}/{len(motion_sources)} 个来源有运动分类，测量失败 {failed} 个。有效窗口和缺测见事件 JSON。')
     for fail in cov['failed_sources']:
         reason='缺少视频索引信息（moov），无法读取；详细错误保留在事件JSON。' if 'moov atom not found' in fail['reason'] else fail['reason']
         lines.append(f'- `{fail["source"]}`：{reason}')
@@ -142,6 +148,7 @@ def render(manifest,results,output_dir,daily=None):
         lines+=['','## 定向质量复核']+[f'- {decision["decision_note"]}' for decision in manifest['root_review_decisions']]
     if manifest.get('final_review_context',{}).get('public_notes'):
         lines+=['','## 路线、停留与覆盖说明']+['- '+note for note in manifest['final_review_context']['public_notes']]
+    dump(output/NAMES[1],index)
     lines+=['','## 校验信息','',f'运行 ID：`{manifest["run_id"]}`；修订：{common["revision"]}',f'事件 JSON SHA256：`{file_hash(output/NAMES[1])}`',f'音频 JSON SHA256：`{index["transcript_sha256"]}`']
     (output/NAMES[2]).write_text('\n'.join(lines)+'\n',encoding='utf-8')
     validate_group(output)
@@ -157,6 +164,7 @@ def approve_final(manifest,output_dir,reviewer,reason,review_result=None):
     """Bind a human-authorized ROOT quality review to the exact three file hashes."""
     if reviewer!='ROOT' or not reason.strip(): raise ValueError('Final approval requires ROOT and a review reason')
     index=validate_group(output_dir,manifest); cov=coverage(manifest)
+    motion.require_current(index,manifest)
     daily=index.get('analysis_daily') or {**{k:index[k] for k in ('summary_evidence_ids','events','interest_points')},'summary':index.get('analysis_summary',index['daily_summary'])}
     geography=analysis.require_geography(manifest,daily)
     if index.get('itinerary_sha256')!=manifest['itinerary']['sha256'] or index.get('geography_sha256')!=geography['sha256']: raise ValueError('Rendered context is stale')
@@ -177,6 +185,7 @@ def approve_final(manifest,output_dir,reviewer,reason,review_result=None):
 def publish(manifest,output_dir,target):
     manifest['published_verified']=False
     output=Path(output_dir); target=Path(target); index=validate_group(output,manifest); cov=coverage(manifest)
+    motion.require_current(index,manifest)
     daily=index.get('analysis_daily') or {**{k:index[k] for k in ('summary_evidence_ids','events','interest_points')},'summary':index.get('analysis_summary',index['daily_summary'])}
     geography=analysis.require_geography(manifest,daily)
     if index.get('itinerary_sha256')!=manifest['itinerary']['sha256'] or index.get('geography_sha256')!=geography['sha256']: raise ValueError('Rendered context is stale')

@@ -5,7 +5,7 @@ from pathlib import Path
 deps=os.environ.get('VLOG_INDEX_DEPS')
 if deps: sys.path.insert(0,str(Path(deps)))
 from vlog_index.store import State,RunLock,dump,read,digest,cleanup_registered
-from vlog_index import media,analysis,asr,report,store,vision,vision_work
+from vlog_index import media,analysis,asr,report,store,vision,vision_work,motion
 
 # codex keeps its v0.1.5 key set; its semantic and geography roles are the same model.
 HOST_MODEL_ROLES={
@@ -1251,6 +1251,8 @@ def final_review_package(args):
     m=load(args); state=Path(m['state_dir']); daily=read(state/'daily.validated.json')
     bindings=analysis.final_review_bindings(m,daily); cov=report.coverage(m)
     package={'run_id':m['run_id'],'revision':m.get('revision',1),'input_digests':bindings,'required_dimensions':sorted(analysis.REVIEW_DIMENSIONS),'itinerary':m['itinerary']['data'],'daily':daily,'geography':m['geography']['data'],'gps_quality':m.get('gps',{}).get('quality'),'all_spatial_stops':m.get('gps',{}).get('stops',[]),'gps_media_coverage':{k:v for k,v in m.get('gps_association',{}).items() if k!='frame_locations'},'supplement_candidates':m.get('supplemental_pending',[]),'supplement_decisions':m.get('supplemental_decisions',{}),'root_targeted_reviews':m.get('root_review_decisions',[]),'review_context':m.get('final_review_context',{}),'coverage':cov,'final_hashes':m.get('final',{}).get('hashes'),'instructions':'ROOT必须结合行程计划与实际、完整GPS路线/全部停留和媒体覆盖、时间地点矛盾、视觉与转写、主体地标候选、补采处置做实质审查。程序只校验记录完整与依赖摘要，不代替语义判断。所有blocking问题必须处置后才批准；未知可按证据作为限制保留，不编造无素材活动。'}
+    if 'motion' in cov:
+        package['technical_intervals']=motion.publication(m)['technical_intervals']
     package['revision_baseline']={'base_revision':m.get('revision',1),'base_daily_sha256':digest(daily),'targets':[{'category':category,'number':n,'expected_sha256':digest(item)} for category in ('events','interest_points') for n,item in enumerate(daily[category],1)]}
     package['revision_baseline']['visual_changes']=[{'review_id':entry['review_id'],'change_sha256':digest(entry['change'])} for entry in daily.get('visual_changes') or []]
     package.update(video_requests=m.get('video_requests',[]),video_observations=m.get('video_observations',[]),review_revision=m.get('review_revision'),evidence_frames=m.get('frames',[])+m.get('supplemental_frames',[]),transcriptions=m.get('transcription',{}),validated_records=[read(state/'analysis'/(p['id']+'.json')) for p in m['packages'] if p['status']=='success'])
@@ -1336,6 +1338,7 @@ def main():
     funcs.update({'attach-review-context':attach_review_context,'final-review-package':final_review_package})
     funcs.update({'naming-plan':naming_plan,'naming-review':naming_review,'naming-apply':naming_apply})
     funcs.update({'hardware-benchmark':hardware_benchmark})
+    funcs.update({'measure-motion':lambda a: motion.measure(load(a),a,save)})
     funcs.update({'configure-concurrency':configure_concurrency,'vision-queue':vision_queue})
     funcs.update({'vision-work':vision_work.run})
     funcs.update({'retry-visual':retry_visual,'accept-dynamic':accept_dynamic,'shot-work':shot_work_action})
@@ -1344,6 +1347,11 @@ def main():
         if name=='init': continue
         p=sub.add_parser(name); p.add_argument('--state',required=True); p.add_argument('--source-id',action='append')
         if name=='prepare': p.add_argument('--blocks',type=int,help='Process a bounded batch; full remaining plan stays pending')
+        if name=='measure-motion':
+            p.add_argument('--motion-tool',required=True,help='Executable for the VP motion scan command (VP or Node)')
+            p.add_argument('--motion-tool-arg',action='append',default=[],help='Repeat for arguments before motion --scan (for Node, the VP CLI script)')
+            p.add_argument('--ffmpeg',help='Explicit motion FFmpeg; defaults to the registered run tool')
+            p.add_argument('--ffprobe',help='Explicit fallback when registered probe lacks the video clock; defaults to the run tool')
         if name=='packages': p.add_argument('--gps'); p.add_argument('--garmin-companion',action='append',help='Explicit source id whose camera accompanies the Garmin recorder'); p.add_argument('--refresh',action='store_true',help='Explicitly rebuild legacy prompt packages; downstream semantic approvals become stale')
         if name=='render': p.add_argument('--daily',help='Semantic Agent merged daily JSON; citations are checked before rendering')
         if name=='accept-dynamic':p.add_argument('--reviewer',choices=('ROOT',),required=True);p.add_argument('--reason',required=True)
