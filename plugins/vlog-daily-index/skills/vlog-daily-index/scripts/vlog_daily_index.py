@@ -285,12 +285,19 @@ def packages(args,manifest=None):
                 matching=[f for f in m['frames'] if f['source_id']==source['id'] and f['id'].startswith(f'{source["id"]}-b{block["index"]:03}-')]
                 if len(matching)==len(block['samples']): created+=stable_block_packages(m,source,block,gps_data)
         save(m); return created
+    refresh=getattr(args,'refresh',False)
     for source in selected_sources(m,args):
         frames=sorted((f for f in m['frames'] if f['source_id']==source['id']),key=lambda f:f['time'])
         if not frames: continue
         previous=[p for p in m['packages'] if p.get('source_id')==source['id'] and not p.get('supplemental')]
-        if previous and m['config'].get('prompt_version','1')!=analysis.PROMPT_VERSION and not getattr(args,'refresh',False) and {fid for p in previous for fid in p['core_frame_ids']}=={f['id'] for f in frames}: continue
-        if previous and getattr(args,'refresh',False): analysis.invalidate_downstream(m,'Explicit visual-prompt package refresh')
+        preserve_previous=bool(previous) and not refresh and m['config'].get('prompt_version','1')!=analysis.PROMPT_VERSION
+        if preserve_previous:
+            covered={fid for p in previous for fid in p['core_frame_ids']}
+            if not covered<={f['id'] for f in frames}:
+                raise ValueError('Legacy visual package frames changed; inspect existing evidence before an explicit package refresh')
+            frames=[f for f in frames if f['id'] not in covered]
+            if not frames: continue
+        if previous and refresh: analysis.invalidate_downstream(m,'Explicit visual-prompt package refresh')
         if source['metadata'].get('location_points') and 'start_seconds' not in source['metadata']['location_points'][0] and not any(p.get('source_id')==source['id'] for p in m['packages']):
             source['metadata']=media.metadata(Path(source['path']))
         tr=m['transcription'].get(source['id'],{}).get('segments',[])
@@ -305,7 +312,8 @@ def packages(args,manifest=None):
         new=analysis.make_packages(source,frames,tr,Path(m['temp_dir'])/'packages',gps=locations)
         existing={p['id']:p for p in m['packages']}
         valid={p['id'] for p in new}
-        m['packages']=[p for p in m['packages'] if p.get('supplemental') or p.get('source_id')!=source['id'] or p['id'] in valid]
+        if not preserve_previous:
+            m['packages']=[p for p in m['packages'] if p.get('supplemental') or p.get('source_id')!=source['id'] or p['id'] in valid]
         for p in new:
             if p['id'] in existing: continue
             p['source_id']=source['id']
@@ -917,6 +925,13 @@ def resolve_supplements(m):
         if plan['extraction_complete'] and plan['package_ids'] and all(packages_by_id.get(pid,{}).get('status')=='success' for pid in plan['package_ids']): resolved.update(plan['request_ids'])
     m['supplemental_pending']=[r for r in m.get('supplemental_pending',[]) if digest(r) not in resolved]
 
+def semantic_visual_records(state, packages):
+    records = [read(state/'analysis'/f'{package["id"]}.json') for package in packages]
+    for record in records:
+        record.pop('screening', None)
+    return records
+
+
 def daily_package(args):
     from types import SimpleNamespace
     from vlog_index.shot_supplement import daily_changes
@@ -926,7 +941,7 @@ def daily_package(args):
         raise ValueError('Dynamic candidates precede daily semantics: run accept-dynamic --reviewer ROOT --reason AUTHORIZED_POLICY, then supplement and shot-work')
     if not cov['analysis_ready']: save(m); raise ValueError('Readable material still has unfinished extraction, ASR, analysis or accepted supplements')
     active=[p for p in m['packages'] if p['status']=='success']
-    results=[read(Path(m['state_dir'])/'analysis'/(p['id']+'.json')) for p in active]
+    results=semantic_visual_records(Path(m['state_dir']),active)
     source_context=[]
     for source in m['sources']:
         item={k:source.get(k) for k in ('id','relative_path','duration','status','error','role')}
@@ -999,7 +1014,7 @@ def gps_review_package(args):
         m.setdefault('review_revision_history',[]).append(m.pop('review_revision'))
     m.update(revision=revision,gps_association=association,published_verified=False,status='awaiting_gps_review')
     m['gps']={'path':args.gps,'quality':data['quality'],'stops':data.get('stops',[]),'gaps':data.get('gaps',[]),'companion_confirmed':True,'confirmation_evidence':args.reason}
-    active=[p for p in m['packages'] if p['status']=='success']; results=[read(state/'analysis'/(p['id']+'.json')) for p in active]
+    active=[p for p in m['packages'] if p['status']=='success']; results=semantic_visual_records(state,active)
     source_context=[{'id':s['id'],'relative_path':s['relative_path'],'duration':s.get('duration'),'status':s['status'],'clock':{k:s.get('metadata',{}).get(k) for k in ('captured_at_utc','time_verified','playback_rate_verified','time_source')}} for s in m['sources']]
     result_path=state/'gps-review.result.json'
     payload={'run_id':m['run_id'],'revision':revision,'scope':'GPS-only targeted semantic revision; retain prior validated visual evidence','previous_daily':prior,'coverage':report.coverage(m),'sources':source_context,'frames':[{k:f.get(k) for k in ('id','source_id','time','pts','precision')} for f in m['frames']],'validated_records':results,'transcriptions':m['transcription'],'gps_context':m['gps'],'gps_association':association,'root_review_decisions':m.get('root_review_decisions',[]),'result_schema':analysis.DailyResult.model_json_schema(),'result_path':str(result_path),'instructions':'用户提供的Garmin为随行数据。仅定向更新受影响的时间/GPS/停留关联，复用既有视觉/ASR，不看图重审，不发ASR。停留相交不是活动事实，画面相似不证明跨来源同一事件，ASR回述不当现场事件，chunk不当精确剪辑点。未知时钟/速率不关联；不跨120秒缺口；SRT优先；坐标仅记录者/相机，非远景目标，不猜具体景物名。位置可逐字引用gps_association.frame_locations完整字典，clips须引用对应frame_id/source_id。遵守本包root_review_decisions中有证据的纠正，不继承其他运行的具体结论。输出完整DailyResult供ROOT重审，不直接发布。'}
@@ -1079,6 +1094,12 @@ def import_geography(args):
 def review_frames(args):
     m=load(args)
     if args.reviewer!='ROOT' or not args.reason.strip(): raise ValueError('Targeted review retrieval requires a ROOT decision and reason')
+    if getattr(args,'roi',None) is not None:
+        if len(args.frame_id or [])!=1: raise ValueError('--roi requires exactly one registered --frame-id')
+        from vlog_index.roi_review import retrieve
+        result=retrieve(m,args.frame_id[0],args.roi,args.reviewer,args.reason)
+        if not result['reused']: save(m)
+        return result
     if getattr(args,'request',None):
         from vlog_index.review_frames import prepare as prepare_frames
         result=prepare_frames(m,read(args.request),args.reviewer,args.reason,extraction_options(m));save(m);return result
@@ -1451,6 +1472,7 @@ def main():
         if name=='review-frames':
             choice=p.add_mutually_exclusive_group(required=True);choice.add_argument('--frame-id',action='append');choice.add_argument('--request',help='Existing bounded video-request JSON; prepare exact PTS frames without first encoding an MP4')
             p.add_argument('--reviewer',choices=('ROOT',),required=True);p.add_argument('--reason',required=True)
+            p.add_argument('--roi',nargs=4,metavar=('X','Y','W','H'),help='One registered frame: normalized display-space origin and extent for a native-pixel crop')
         if name=='map-lookup': p.add_argument('--requests',required=True); p.add_argument('--provider',choices=('photon','osm'),required=True); p.add_argument('--output',required=True); p.add_argument('--retry-failed',action='store_true')
         if name=='subject-targets': p.add_argument('--targets'); p.add_argument('--template')
         if name=='gps-build': p.add_argument('--fit-dir',required=True); p.add_argument('--output',required=True); p.add_argument('--date'); p.add_argument('--timezone',default='Asia/Shanghai')

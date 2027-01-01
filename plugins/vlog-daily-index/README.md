@@ -4,7 +4,7 @@
 
 ## 安装
 
-此仓库沿用现有 marketplace 布局。技能源码位于 [`skills/vlog-daily-index/`](./skills/vlog-daily-index/)，版本为 `0.10.0`。两个宿主并列支持。
+此仓库沿用现有 marketplace 布局。技能源码位于 [`skills/vlog-daily-index/`](./skills/vlog-daily-index/)，版本为 `0.11.0`。两个宿主并列支持。
 
 Codex：
 
@@ -46,6 +46,10 @@ python scripts/vlog_daily_index.py --help
 ```
 
 测试使用合成数据和 mock。未配置 FFmpeg/ffprobe 时，真实合成媒体测试会明确跳过；测试成功不能替代新主机上的工具、ASR 协议与硬件小样验证。相关方法见[发布检验](./skills/vlog-daily-index/references/release-verification.md)。
+
+## 0.11.0 画面筛查与局部复核
+
+新画面包沿用现有抽帧，按实际源帧记录可读文字、前景人物、边缘入画、主体细节与脸部细节。发布同时提供可用的显示方向与播放帧率。对影响选片且缩略帧难判的位置，主控可用 `review-frames --frame-id FRAME_ID --roi X Y W H` 查看原尺寸显示像素裁片。旧日缺少筛查时保留未评估状态。见[视觉结果合同](./skills/vlog-daily-index/references/interfaces.md#视觉包与结果)和[局部复核](./skills/vlog-daily-index/references/roi-review.md)。
 
 ## 0.10.0 全天运动区间
 

@@ -50,7 +50,7 @@ def update_transcript(day, sources, utterances=None):
 class UtterancePublicationTests(unittest.TestCase):
     def test_render_approve_publish_and_read_back_exact_sentence_evidence(self):
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             archive = root / 'archive'
             archive.mkdir()
             media = archive / 'fixture.mp4'
@@ -99,7 +99,7 @@ class UtterancePublicationTests(unittest.TestCase):
 
     def test_invalid_timing_identity_and_text_are_rejected_despite_valid_file_hashes(self):
         with tempfile.TemporaryDirectory() as td:
-            day = Path(td) / 'day'
+            day = Path(td).resolve() / 'day'
             publish(day)
             transcription, utterances = utterance_fixture()
             cases = [
@@ -132,7 +132,7 @@ class UtteranceQueryTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name) / 'library'
+        self.root = Path(self.temp.name).resolve() / 'library'
         self.day = self.root / 'day'
         publish(self.day)
         self.dbfile = self.root.parent / 'query.duckdb'
@@ -227,7 +227,8 @@ class UtteranceQueryTests(unittest.TestCase):
             first, = query.search(db, '他飞走了', kind='transcript', limit=1)
             self.assertEqual((first['kind'], first['start_s'], first['precision']), ('utterance', 3.2, 'service_segment'))
             rows = query.search(db, '他飞走了', kind='transcript')
-            self.assertEqual([row['evidence'] for row in rows], [['p0'], ['p1']])
+            self.assertEqual([row['evidence'] for row in rows], [['p0'], ['p0'], ['p1']])
+            self.assertEqual([row['precision'] for row in rows], ['service_segment', 'chunk', 'chunk'])
         finally:
             db.close()
 
