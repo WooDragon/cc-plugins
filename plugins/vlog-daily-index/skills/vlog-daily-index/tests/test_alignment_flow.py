@@ -1,0 +1,159 @@
+"""Regression coverage for the independent forced-alignment queue and sample clock."""
+import copy
+from email import policy
+from email.parser import BytesParser
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import httpx
+
+from test_reliability import PROTOCOL, wav_file
+from vlog_index import alignment, asr, media, store
+
+
+def form(request):
+    header=('Content-Type: '+request.headers['content-type']+'\r\n\r\n').encode()
+    return {part.get_param('name',header='content-disposition'):part.get_payload(decode=True)
+            for part in BytesParser(policy=policy.default).parsebytes(header+request.read()).iter_parts()}
+
+
+def with_transport(transport):
+    real_client=httpx.Client
+    return patch.object(httpx,'Client',side_effect=lambda **options:real_client(transport=transport))
+
+
+def answer(text='他飞走了',missing=False):
+    return {'items':[{'text':ch,'start_time':None if missing else (i+1)/10,
+                      'end_time':None if missing else (i+2)/10} for i,ch in enumerate(text)]}
+
+
+def ndjson(value):
+    return httpx.Response(200,content=json.dumps(value)+'\n',headers={'content-type':'application/x-ndjson'})
+
+
+class AlignmentFlow(unittest.TestCase):
+    def fixture(self,root,count=1):
+        source={'id':'s','status':'ready','role':'camera','relative_path':'OA5P.mp4'}
+        parents=[{'id':f'w{i}','source_id':'s','start':i,'end':i+1,'core_start':i,'core_end':i+1,
+                  'text':'他飞走了。','precision':'chunk'} for i in range(count)]
+        manifest={'config':{'asr_service':'http://asr.invalid','align_asr':True},
+                  'state_dir':str(root/'state'),'temp_dir':str(root/'temp'),'temporary_artifacts':[],
+                  'sources':[source],'transcription':{'s':{'status':'success','segments':parents}}}
+        (root/'temp').mkdir()
+        for i,parent in enumerate(parents):
+            wav=root/'temp'/(parent['id']+'.wav'); wav_file(wav,1)
+            with wav.open('rb') as audio: signature=asr.upload_signature(audio)
+            clock={'start_sample':16000*i,'sample_rate':16000,'sample_count':16000,
+                   'track_index':1,'source_audio_offset':0}
+            alignment.record_upload(manifest,parent,wav,{'upload':signature},clock)
+        return manifest,parents
+
+    def test_cold_model_list_only_checks_shape_and_posts_selected_id(self):
+        with tempfile.TemporaryDirectory() as folder,patch.dict(os.environ,{'LOCALAPPDATA':folder}):
+            root=Path(folder); wav=root/'input.wav'; wav_file(wav,1)
+            requests=[]
+            def respond(request):
+                if request.method=='GET': return httpx.Response(200,json={'data':[]})
+                fields=form(request); requests.append(fields)
+                return ndjson({'text':'他飞走了。','is_final':True})
+            protocol={**PROTOCOL,'text_mode':'final'}
+            with with_transport(httpx.MockTransport(respond)):
+                client=asr.ASRClient('http://asr.invalid',protocol=protocol,model='configured/authorized')
+                self.assertEqual(client.preflight()['data'],[])
+                result=client.transcribe(wav,root/'raw.json',capture_upload=True)
+                client.client.close()
+            self.assertEqual([p['model'] for p in requests],[b'configured/authorized'])
+            self.assertEqual(result['upload']['wav_sha256'],store.file_hash(wav))
+            with with_transport(httpx.MockTransport(lambda request:httpx.Response(200,json={'data':[{}]}))):
+                with self.assertRaisesRegex(ValueError,'model-list'):
+                    client=asr.ASRClient('http://asr.invalid'); client.preflight()
+
+    def test_complete_batch_pins_parent_and_wav_and_replays_without_network(self):
+        with tempfile.TemporaryDirectory() as folder,patch.dict(os.environ,{'LOCALAPPDATA':folder}):
+            manifest,parents=self.fixture(Path(folder),2); original=copy.deepcopy(parents)
+            calls=[]
+            def respond(request):
+                if request.method=='GET': return httpx.Response(200,json={'data':[{'id':asr.MODEL}]})
+                calls.append(form(request))
+                return ndjson(answer(missing=len(calls)==2))
+            with with_transport(httpx.MockTransport(respond)):
+                result=alignment.run(manifest)
+            self.assertEqual((result['requests'],result['precise_utterances'],result['coarse_utterances']),(2,1,1))
+            self.assertEqual(parents,original)
+            self.assertEqual((calls[0]['model'],calls[0]['language'],calls[0]['diarize'],calls[0]['stream']),
+                             (asr.ALIGNMENT_MODEL.encode(),b'Chinese',b'false',b'false'))
+            self.assertEqual(calls[0]['text'].decode(),parents[0]['text'])
+            self.assertEqual(calls[0]['file'],(Path(manifest['temp_dir'])/'w0.wav').read_bytes())
+            rows=manifest['utterances']['s']
+            self.assertEqual([(row['parent_id'],row['start'],row['end'],row['precision']) for row in rows],
+                             [('w0',0.1,0.5,'service_segment'),('w1',1,2,'chunk')])
+            # Emulate a crash after dumping the HTTP reply and before committing its SQLite slot.
+            state=store.State(manifest['state_dir'])
+            state.db.execute('DELETE FROM tasks WHERE key=?',(alignment._slot(manifest,parents[0]),))
+            state.db.commit(); state.close()
+            manifest.pop('utterances')
+            with patch.object(httpx,'Client',side_effect=AssertionError('unexpected HTTP')):
+                result=alignment.run(manifest)
+                alignment.require_finished(manifest)
+            self.assertEqual(result['requests'],0)
+            self.assertEqual(manifest['utterances']['s'],rows)
+
+    def test_disconnect_blocks_both_models_until_terminal_acknowledgement(self):
+        class Disconnect(httpx.SyncByteStream):
+            def __iter__(self):
+                yield json.dumps(answer()).encode()+b'\n'
+                raise httpx.ReadError('disconnect before EOF')
+        with tempfile.TemporaryDirectory() as folder,patch.dict(os.environ,{'LOCALAPPDATA':folder}):
+            root=Path(folder); manifest,_=self.fixture(root,2); posts=[]
+            def respond(request):
+                if request.method=='GET': return httpx.Response(200,json={'data':[]})
+                posts.append(form(request)['model'])
+                return httpx.Response(200,stream=Disconnect(),headers={'content-type':'application/x-ndjson'})
+            with with_transport(httpx.MockTransport(respond)):
+                self.assertEqual(alignment.run(manifest)['status'],'unknown')
+                self.assertNotIn('utterances',manifest)
+                ordinary=asr.ASRClient('http://asr.invalid',protocol=PROTOCOL)
+                with self.assertRaisesRegex(asr.UnknownServerState,'prior server task'):
+                    ordinary.transcribe(root/'temp'/'w0.wav',root/'ordinary.json')
+                self.assertEqual(store.read(ordinary.gate)['operation'],'align')
+                ordinary.acknowledge_terminal('synthetic independent service termination confirmation')
+                ordinary.client.close()
+            self.assertEqual(posts,[asr.ALIGNMENT_MODEL.encode()])
+            with self.assertRaisesRegex(ValueError,'Finish'):
+                alignment.require_finished(manifest)
+
+    def test_legacy_without_verified_wav_keeps_coarse_search_and_does_not_open_client(self):
+        with tempfile.TemporaryDirectory() as folder:
+            manifest,_=self.fixture(Path(folder))
+            manifest['config'].pop('align_asr'); manifest.pop('asr_uploads')
+            with patch.object(httpx,'Client',side_effect=AssertionError('unexpected HTTP')):
+                with self.assertRaisesRegex(ValueError,'requires --parent-id'):
+                    alignment.run(manifest,reacquire=True)
+                result=alignment.run(manifest)
+            self.assertEqual(result['coarse_utterances'],1)
+            self.assertEqual(manifest['utterances']['s'][0]['review_reasons'],
+                             ['original_wav_or_source_clock_unavailable'])
+
+    def test_cross_block_clock_uses_actual_placement_and_refuses_gaps(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder); blocks=[]
+            for i in range(2):
+                path=root/f'{i}.wav'; wav_file(path,1)
+                blocks.append({'path':path,'start':i,'end':1+i,
+                               'audio_clock':{'start_sample':16000*i+8000,'sample_rate':16000,
+                                              'track_index':1,'sample_count':16000,'source_audio_offset':-0.5}})
+            clock={}
+            self.assertTrue(media.cut_audio_blocks(blocks,0.25,1.75,root/'chunk.wav',audio_clock=clock))
+            self.assertEqual(clock,{'start_sample':12000,'sample_rate':16000,'sample_count':24000,
+                                    'track_index':1,'source_audio_offset':-0.5})
+            blocks[1]['audio_clock']['start_sample']+=800
+            clock={}
+            self.assertTrue(media.cut_audio_blocks(blocks,0.25,1.75,root/'chunk.wav',audio_clock=clock))
+            self.assertEqual(clock,{})
+
+
+if __name__=='__main__': unittest.main()

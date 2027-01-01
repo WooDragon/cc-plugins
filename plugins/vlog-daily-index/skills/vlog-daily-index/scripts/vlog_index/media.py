@@ -189,7 +189,7 @@ def _balanced_select_sum(expressions):
         terms=[f'({terms[i]}+{terms[i+1]})' if i+1<len(terms) else terms[i] for i in range(0,len(terms),2)]
     return terms[0]
 
-def extract_block(ffmpeg, source, block, output_dir, candidate, audio_output=None,preview=None,diagnostics=None,select_before_download=False,coalesce_requests=False):
+def extract_block(ffmpeg, source, block, output_dir, candidate, audio_output=None,preview=None,diagnostics=None,select_before_download=False,coalesce_requests=False,audio_clock=None):
     output_dir=Path(output_dir); output_dir.mkdir(parents=True,exist_ok=True)
     offset=source['start_pts']; points=block['samples']; args,download=hardware_args(candidate)
     # Planned decimal rounding must not move an exact final-frame threshold past EOF.
@@ -202,7 +202,7 @@ def extract_block(ffmpeg, source, block, output_dir, candidate, audio_output=Non
     cmd=[ffmpeg,'-hide_banner','-loglevel','verbose' if diagnostics else 'info',*args,'-ss',block['start'],'-t',block['end']-block['start'],'-copyts','-i',source['path'],'-map','0:v:0','-an','-vf',vf,'-fps_mode','vfr','-q:v','3','-y',output_dir/'%04d.jpg']
     if audio_output:
         Path(audio_output).parent.mkdir(parents=True,exist_ok=True)
-        cmd+=['-map','0:a:0','-vn','-af','asetpts=PTS-STARTPTS','-ac','1','-ar','16000','-c:a','pcm_s16le',audio_output]
+        cmd+=['-map','0:a:0','-vn','-af',AUDIO_CLOCK_FILTER if audio_clock is not None else 'asetpts=PTS-STARTPTS','-ac','1','-ar','16000','-c:a','pcm_s16le',audio_output]
     if diagnostics: cmd.insert(1,'-benchmark')
     process_start=time.monotonic(); pid=None
     if diagnostics:
@@ -218,6 +218,8 @@ def extract_block(ffmpeg, source, block, output_dir, candidate, audio_output=Non
     process_end=time.monotonic()
     if diagnostics: Path(diagnostics).write_text(result.stderr,encoding='utf-8')
     if audio_output and not valid_audio(audio_output,block['end']-block['start']): raise RuntimeError('Incomplete combined WAV output')
+    if audio_output and audio_clock is not None:
+        audio_clock.update(decoded_audio_clock(source,audio_output,result.stderr))
     logged=re.findall(r'Parsed_showinfo_(\d+)[^\n]*\bn:\s*\d+[^\n]*pts_time:([\d.eE+-]+)',result.stderr)
     decoded=[float(t) for index,t in logged if index=='0'] if coalesce_requests else []
     pts=[float(t) for index,t in logged if not coalesce_requests or index!='0']
@@ -422,11 +424,49 @@ def benchmark_summary(output_dir):
     (output/'benchmark-summary.md').write_text('\n'.join(lines)+'\n',encoding='utf-8')
     return {'summary_json':str(output/'benchmark-summary.json'),'summary_markdown':str(output/'benchmark-summary.md'),'profiles':profiles,'verified_frame_pairs':len(comparisons)}
 
-def extract_audio(ffmpeg, source, start, end, output):
+AUDIO_RATE=16000
+AUDIO_CLOCK_FILTER='aresample=16000,asettb=1/16000,ashowinfo,asetpts=PTS-STARTPTS'
+AUDIO_FRAME=re.compile(r'(?:Parsed_)?ashowinfo[^\n]*\bpts:\s*(-?\d+)\b[^\n]*\brate:16000\b[^\n]*\bnb_samples:\s*(\d+)')
+
+
+def decoded_audio_clock(source,wav_path,stderr):
+    """Prove a continuous placement of the samples before resetting the WAV clock."""
+    streams=source.get('probe',{}).get('streams',[])
+    audio=next((s for s in streams if s.get('codec_type')=='audio'),{})
+    video=next((s for s in streams if s.get('codec_type')=='video'),{})
+    first=None; sample_count=0
+    for match in AUDIO_FRAME.finditer(stderr):
+        pts,count=map(int,match.groups())
+        if first is None: first=pts
+        # Resampling can round by one sample; a real PTS gap is not a linear WAV clock.
+        if abs(pts-(first+sample_count))>1 or count<=0: return {}
+        sample_count+=count
+    try: video_origin=float(video['start_time'])
+    except (KeyError,TypeError,ValueError): return {}
+    if first is None or not math.isfinite(video_origin) or type(audio.get('index')) is not int: return {}
+    with wave.open(str(wav_path),'rb') as wav:
+        if wav.getframerate()!=AUDIO_RATE or wav.getnframes()!=sample_count: return {}
+    return {'start_sample':first,'sample_count':sample_count,'sample_rate':AUDIO_RATE,
+            'source_audio_offset':-video_origin,'track_index':audio['index']}
+
+
+def extract_audio(ffmpeg, source, start, end, output, *, audio_clock=None):
     # Consume interleaved video packets sequentially into the null muxer. No video
     # decode/output copy is created; this avoids sparse SMB reads for audio-only maps.
-    command([ffmpeg,'-hide_banner','-loglevel','error','-ss',start,'-t',end-start,'-i',source['path'],'-map','0:a:0','-ac','1','-ar','16000','-c:a','pcm_s16le','-y',output,'-map','0:v:0','-c:v','copy','-an','-f','null',os.devnull])
+    clock_args=[]; seek=start
+    if audio_clock is not None:
+        clock_args=['-copyts']
+        # Seek on the container clock so targeted reacquisition still selects a video-relative window.
+        container_origin=source.get('probe',{}).get('format',{}).get('start_time')
+        if container_origin is not None: seek=start+source.get('start_pts',0)-float(container_origin)
+        if not math.isfinite(seek) or seek<0: raise ValueError('Cannot map selected audio window to the container clock')
+    filters=['-af',AUDIO_CLOCK_FILTER] if audio_clock is not None else []
+    result=command([ffmpeg,'-hide_banner','-loglevel','info' if clock_args else 'error',*clock_args,
+                    '-ss',seek,'-t',end-start,'-i',source['path'],'-map','0:a:0',*filters,
+                    '-ac','1','-ar','16000','-c:a','pcm_s16le','-y',output,
+                    '-map','0:v:0','-c:v','copy','-an','-f','null',os.devnull])
     if not valid_audio(output,end-start): raise RuntimeError('Incomplete or invalid WAV output')
+    if audio_clock is not None: audio_clock.update(decoded_audio_clock(source,output,result.stderr))
 
 def valid_audio(path,duration):
     try:
@@ -434,16 +474,21 @@ def valid_audio(path,duration):
             return wav.getnchannels()==1 and wav.getframerate()==16000 and wav.getsampwidth()==2 and abs(wav.getnframes()/16000-duration)<0.05 and Path(path).stat().st_size>=wav.getnframes()*2+44
     except (OSError,wave.Error,EOFError): return False
 
-def cut_audio_blocks(blocks,start,end,output):
+def cut_audio_blocks(blocks,start,end,output, *, audio_clock=None):
     """Cut only local PCM derivatives; never reread the original for ASR chunks."""
-    cursor=start; pieces=[]
+    cursor=start; pieces=[]; source_pieces=[]
     for block in sorted(blocks,key=lambda b:b['start']):
         if block['end']<=cursor: continue
         if block['start']>cursor+0.001: return False
         stop=min(end,block['end'])
-        with wave.open(block['path'],'rb') as wav:
-            wav.setpos(min(wav.getnframes(),round((cursor-block['start'])*16000)))
-            pieces.append(wav.readframes(round((stop-cursor)*16000)))
+        with wave.open(str(block['path']),'rb') as wav:
+            position=min(wav.getnframes(),round((cursor-block['start'])*AUDIO_RATE))
+            wav.setpos(position)
+            data=wav.readframes(round((stop-cursor)*AUDIO_RATE)); pieces.append(data)
+            if audio_clock is not None:
+                origin=block.get('audio_clock')
+                if origin and wav.getnframes()==origin['sample_count'] and origin.get('sample_rate')==AUDIO_RATE:
+                    source_pieces.append({**origin,'start_sample':origin['start_sample']+position,'sample_count':len(data)//2})
         cursor=stop
         if cursor>=end-0.00001: break
     if cursor<end-0.00001: return False
@@ -451,6 +496,14 @@ def cut_audio_blocks(blocks,start,end,output):
     with wave.open(str(output),'wb') as wav:
         wav.setnchannels(1); wav.setsampwidth(2); wav.setframerate(16000); wav.writeframes(b''.join(pieces))
     if not valid_audio(output,end-start): raise RuntimeError('Incomplete local audio chunk')
+    if audio_clock is not None and len(source_pieces)==len(pieces) and source_pieces:
+        first=source_pieces[0]; count=0
+        for piece in source_pieces:
+            if (piece['source_audio_offset']!=first['source_audio_offset'] or piece['track_index']!=first['track_index']
+                    or abs(piece['start_sample']-first['start_sample']-count)>2):
+                return True  # usable transcription WAV, no continuous original clock
+            count+=piece['sample_count']
+        audio_clock.update({**first,'sample_count':count})
     return True
 
 def unchanged(source):
