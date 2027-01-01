@@ -227,7 +227,7 @@ def interval(value):
     return start, end, value['precision']
 
 
-def publication_rows(root, location, previous=None):
+def publication_rows(root, location, previous=None, *, include_selection=False):
     candidate = publication_bytes(location)
     byte_digest = candidate[2]
     checksum = digest([PUBLICATION_PARSER, byte_digest])
@@ -307,7 +307,10 @@ def publication_rows(root, location, previous=None):
     if 'technical_intervals' not in index and previous in (
             digest([prior_parser, byte_digest]), digest(['query-parser-utterances-v2', byte_digest])):
         return checksum, None
-    return checksum, (index, transcript, sources, motion, coverage)
+    rows = (index, transcript, sources)
+    if include_selection:
+        rows += (motion, coverage)
+    return checksum, rows
 
 
 def replace_unit(db, scope, root, kind, data):
@@ -386,7 +389,7 @@ def refresh(db, config):
                 checksum,data = digest([str(p) for p in discovered]),None
                 changed = previous != checksum
             elif kind=='publication':
-                checksum, data = publication_rows(root, location, previous)
+                checksum, data = publication_rows(root, location, previous, include_selection=True)
                 changed = data is not None
             else:
                 checksum, data = dit_rows(root, location)
