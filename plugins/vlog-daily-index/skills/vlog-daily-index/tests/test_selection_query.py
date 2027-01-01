@@ -72,6 +72,15 @@ class MotionSelectionTests(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.assertFalse(any(row['stale'] for row in query.refresh(self.db, self.config)))
 
+    def test_motion_publication_keeps_the_three_fields_consumed_by_shot_review(self):
+        checksum, (index, transcript, sources) = query.publication_rows(self.root, self.day)
+        cache_checksum, cache_rows = query.publication_rows(self.root, self.day, include_selection=True)
+
+        self.assertEqual(cache_checksum, checksum)
+        self.assertEqual(cache_rows[:3], (index, transcript, sources))
+        self.assertEqual([row['id'] for row in cache_rows[3]], ['move-a', 'move-b'])
+        self.assertEqual(cache_rows[4]['s']['status'], 'partial')
+
     def test_closed_end_speech_exclusion_and_scope_clipped_minimum(self):
         self.db.close()
         db = query.connect(self.cache, readonly=True)
