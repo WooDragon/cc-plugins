@@ -154,6 +154,30 @@ class InlineMotion(unittest.TestCase):
         self.assertEqual([row['source_id'] for row in self.worker_calls()], ['a', 'b'])
         self.assertNotEqual(*[row['pid'] for row in self.worker_calls()])
 
+    def test_prestart_process_is_reused_and_closed(self):
+        worker = self.worker()
+        worker.prestart()
+        process = worker._process
+        task = self.work(worker, self.manifest['sources'][0])
+        measured, keep = worker.scan(task)
+        self.assertFalse(keep)
+        self.assertEqual(measured['coverage']['status'], 'measured')
+        self.assertEqual(self.worker_calls()[0]['pid'], process.pid)
+        worker.close()
+        self.assertEqual(process.returncode, 0)
+        self.assertIsNone(worker._process)
+
+    def test_failed_prestart_can_retry_at_the_first_real_request(self):
+        worker = self.worker()
+        with patch.object(motion_inline.subprocess, 'Popen', side_effect=OSError('fixture launch failure')):
+            worker.prestart()
+        self.assertIsNone(worker._process)
+        self.assertIsNone(worker._errors)
+        task = self.work(worker, self.manifest['sources'][0])
+        measured, keep = worker.scan(task)
+        self.assertFalse(keep)
+        self.assertEqual(measured['coverage']['status'], 'measured')
+
 
 if __name__ == '__main__':
     unittest.main()

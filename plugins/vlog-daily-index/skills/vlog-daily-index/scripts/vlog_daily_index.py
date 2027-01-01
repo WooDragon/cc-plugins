@@ -493,6 +493,7 @@ def _continue_day_parallel(args):
                 existing=m.get('motion',{}).get(source['id'],{})
                 if existing.get('coverage',{}).get('status') in (None,'failed'):
                     motion_inline.commit(m,source,motion._failed(source,str(error)[:1000]))
+    prestart_motion=inline is not None and not m.get('motion')
     analysed={fid for p in m['packages'] if p['status']=='success' for fid in p['core_frame_ids']}
     def ready_chunks(ctx):
         for job in list(ctx['waiting']):
@@ -507,7 +508,7 @@ def _continue_day_parallel(args):
         if primary['backend']=='qsv': candidates.append({'backend':'d3d11va','adapter':primary['adapter']})
         if primary['backend']!='cpu': candidates.append({'backend':'cpu','adapter':None})
         directory=Path(m['temp_dir'])/'frames'/source['id']/f'b{block["index"]:03}'
-        motion_options={'motion_output':job['motion_output']} if job.get('motion_output') else {}
+        motion_options={'motion_output':job['motion_output'],'motion_status':job['motion_capture']} if job.get('motion_output') else {}
         for candidate in candidates:
             if clock_args: job['audio_clock'].clear()
             try: return media.extract_block(m['config']['ffmpeg'],source,block,directory,candidate,audio_output=job['audio_output'],preview=source.get('preview'),**clock_args,**extraction_options(m),**motion_options),errors
@@ -538,7 +539,8 @@ def _continue_day_parallel(args):
             for block in source['blocks']:
                 key=media.extraction_key(source,block,source['preview'],m['config'].get('extraction_pipeline')); cache=state.get(key)
                 reusable=cache and cache['status']=='success' and (all(Path(f['path']).exists() for f in cache['payload']['frames']) or all(f['id'] in analysed for f in cache['payload']['frames']))
-                motion_output=inline.plan_block(motion_task,block,reusable) if motion_task else None
+                prior_capture=cache['payload'].get('motion_capture') if motion_task and cache else None
+                motion_output=inline.plan_block(motion_task,block,reusable,prior_capture) if motion_task else None
                 if reusable:
                     known={f['id'] for f in m['frames']}; m['frames'] += [f for f in cache['payload']['frames'] if f['id'] not in known]
                     if visual: stable_block_packages(m,source,block,gps_data)
@@ -555,7 +557,8 @@ def _continue_day_parallel(args):
                         audio_output=None
                 if not reusable or audio_output:
                     work_key=key if not reusable else digest({'audio_block':source['id'],'start':work['start'],'end':work['end'],'version':1})
-                    media_jobs.append({'ctx':ctx,'source':source,'block':work,'original_block':block,'key':work_key,'need_frames':not reusable,'audio_output':audio_output,'audio_clock':{},'motion_output':motion_output}); ctx['media_remaining']+=1
+                    motion_capture={'key':motion_task.key,'complete':False} if motion_output else None
+                    media_jobs.append({'ctx':ctx,'source':source,'block':work,'original_block':block,'key':work_key,'need_frames':not reusable,'audio_output':audio_output,'audio_clock':{},'motion_output':motion_output,'motion_capture':motion_capture}); ctx['media_remaining']+=1
             ready_chunks(ctx)
             if motion_task and not motion_task.pending_blocks: motion_jobs.append(motion_task)
         m['status']='running'; m['queue_state']={'effective_media_slots':slots,'asr_concurrency':1}; save(m)
@@ -583,8 +586,27 @@ def _continue_day_parallel(args):
                     if not stopped and slot not in busy and media_jobs and len(motion_jobs)<len(slots):
                         job=media_jobs.pop(0)
                         if inline: inline.start_block(job['motion_output'])
-                        state.put(job['key'],'media','running',{'source_id':job['source']['id'],'block':job['block'],'slot':slot}); active[media_pool.submit(extract,job,slot)]=('media',job,slot)
+                        capture={'motion_capture':job['motion_capture']} if job['motion_output'] else {}
+                        state.put(job['key'],'media','running',{'source_id':job['source']['id'],'block':job['block'],'slot':slot,**capture}); active[media_pool.submit(extract,job,slot)]=('media',job,slot)
+                        if prestart_motion and job['motion_output']:
+                            prestart_motion=False
+                            motion_pool.submit(inline.prestart)
                 if not active:
+                    if inline and m['status']=='paused_backpressure' and not pause.exists():
+                        tasks=(ctx['motion_task'] for ctx in contexts if 'motion_task' in ctx)
+                        deferred=inline.pressure_deferrals(tasks,pressure)
+                        if deferred:
+                            deferred_ids={task.source['id'] for task in deferred}
+                            for task in deferred: inline.defer_for_pressure(task)
+                            save(m)  # Preserve the recovery decision before reclaiming temporary bytes.
+                            for task in deferred: inline.release(task,registered_only=True)
+                            for ctx in contexts:
+                                if ctx['source']['id'] in deferred_ids: ctx.pop('motion_task',None)
+                            for job in media_jobs:
+                                if job['source']['id'] in deferred_ids: job['motion_output']=None
+                            pressure=media_pressure(m); m['queue_state'].update(pressure)
+                            if not pressure['reason']:
+                                stopped=False; m['status']='running'; save(m); continue
                     if any(c['waiting'] for c in contexts) and not stopped: raise RuntimeError('Local audio blocks do not cover remaining ASR chunks')
                     break
                 done,_=wait(active,timeout=1,return_when=FIRST_COMPLETED)
@@ -598,7 +620,8 @@ def _continue_day_parallel(args):
                     ctx=job['ctx']; source=ctx['source']
                     try: result=future.result()
                     except Exception as error:
-                        state.put(job['key'],'asr' if kind=='audio' else 'media','unknown' if isinstance(error,asr.UnknownServerState) else 'failed',{'error':str(error)})
+                        capture={'motion_capture':{**job['motion_capture'],'complete':False}} if job.get('motion_output') else {}
+                        state.put(job['key'],'asr' if kind=='audio' else 'media','unknown' if isinstance(error,asr.UnknownServerState) else 'failed',{'error':str(error),**capture})
                         m.setdefault('run_errors',[]).append({'source':source['id'],'stage':kind,'error':str(error)}); stopped=True; m['status']='paused_error'; save(m); continue
                     if kind=='audio':
                         segment=asr_window(source['id'],job['chunk'],job['key'],result['text'])
@@ -614,9 +637,11 @@ def _continue_day_parallel(args):
                         if job['audio_output']:
                             record=audio_block_record(m,job['audio_output'],job['block'],job['audio_clock'])
                             if record not in ctx['audio_blocks']: ctx['audio_blocks'].append(record)
-                        state.put(job['key'],'media','success',{'frames':frames,'audio':str(job['audio_output']) if job['audio_output'] else None}); ctx['media_remaining']-=1
+                        capture={'motion_capture':job['motion_capture']} if job['motion_output'] else {}
+                        state.put(job['key'],'media','success',{'frames':frames,'audio':str(job['audio_output']) if job['audio_output'] else None,**capture}); ctx['media_remaining']-=1
                         if job['motion_output']:
                             task=ctx['motion_task']; task.pending_blocks-=1
+                            if not job['motion_capture']['complete']: task.failed_blocks.add(job['original_block']['index'])
                             if not task.pending_blocks: motion_jobs.append(task)
                         ready_chunks(ctx)
                         if visual and job['need_frames']:

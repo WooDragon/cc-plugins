@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+import re
+import stat
 import subprocess
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 from threading import Event, Timer
@@ -15,6 +17,7 @@ from .store import digest, dump, read
 _RAW_FRAME_BYTES = 160 * 90
 _JITTER_CYCLE = [1, 1, -1, -1, 0, 0]
 _REPLY_TIMEOUT_SECONDS = 900
+_PRESSURE_REASON = 'inline_motion_deferred_for_disk_pressure'
 
 
 @dataclass
@@ -25,6 +28,7 @@ class SourceWork:
     raw_paths: dict
     pending_blocks: int = 0
     reusable_blocks_missing_motion: bool = False
+    failed_blocks: set = field(default_factory=set)
 
 
 class InlineMotion:
@@ -39,6 +43,13 @@ class InlineMotion:
         for path in (self.work_dir, self.cache_dir):
             motion._require(path.resolve() == path and not path.is_relative_to(self.source_root),
                             'Inline motion artifacts must reside in the local run directories')
+        for source in manifest['sources']:
+            deferred = manifest.get('motion_deferred', {}).get(source['id'], {})
+            key, indices = deferred.get('key'), deferred.get('blocks')
+            if (isinstance(key, str) and re.fullmatch(r'[a-f0-9]{64}', key)
+                    and isinstance(indices, list) and all(type(index) is int and index >= 0 for index in indices)):
+                paths = self._raw_paths(key, indices)
+                self.release(SourceWork(source, {}, key, paths), registered_only=True)
         config = manifest['config']['inline_motion']
         self.command = [motion._executable(config['tool']), *config['args'], 'motion', '--scan']
         self.measurement = motion._version(self.command, '--sampled-version')
@@ -54,6 +65,9 @@ class InlineMotion:
     def prepare_source(self, source):
         previous = self.manifest.get('motion', {}).get(source['id'], {})
         context = motion._source_context(source)
+        deferred = self.manifest.get('motion_deferred', {}).get(source['id'], {})
+        if deferred.get('source_context') == context:
+            return None
         if (previous.get('source_context') == context
                 and previous['coverage'].get('measurement', {}).get('measure_version') == 'motion-scan-v1'):
             # An explicit stand-alone backfill can resolve an unavailable older block.
@@ -72,7 +86,7 @@ class InlineMotion:
             'extraction_pipeline': self.manifest['config'].get('extraction_pipeline'),
         }
         key = digest(identity)
-        raw_paths = {block['index']: self.work_dir / f'{key}-{block["index"]}.gray' for block in source['blocks']}
+        raw_paths = self._raw_paths(key, (block['index'] for block in source['blocks']))
         task = SourceWork(source, identity, key, raw_paths)
         local = self.cache_dir / (key + '.json')
         reused = motion._reuse(local, key, previous, source, identity)
@@ -82,10 +96,17 @@ class InlineMotion:
             return None
         return task
 
-    def plan_block(self, task, block, reusable):
+    def plan_block(self, task, block, reusable, capture=None):
         path = task.raw_paths[block['index']]
-        if path.is_file() and path.with_suffix('.json').is_file():
+        gray, inventory, inventory_temp = self._paths(path)
+        has_gray, has_inventory = gray.is_file(), inventory.is_file()
+        if has_gray or has_inventory or inventory_temp.is_file():
             self._register(path)
+        failed_capture = capture and capture.get('key') == task.key and not capture.get('complete')
+        if failed_capture and reusable:
+            task.failed_blocks.add(block['index'])
+            return None
+        if not failed_capture and has_gray and has_inventory:
             return None
         if reusable:
             task.reusable_blocks_missing_motion = True
@@ -108,19 +129,77 @@ class InlineMotion:
     def _paths(path):
         return path, path.with_suffix('.json'), path.with_suffix('.json.tmp')
 
-    def release(self, task):
+    def _raw_paths(self, key, indices):
+        return {index: self.work_dir / f'{key}-{index}.gray' for index in indices}
+
+    def pressure_deferrals(self, tasks, pressure):
+        """Find unfinished captures whose registered bytes can clear the disk high-water mark."""
+        if pressure['reason'] not in ('temp_limit_bytes', 'min_free_bytes'):
+            return []
+        config = self.manifest['config']
+        required = max(
+            pressure['registered_temp_bytes'] - config.get('temp_limit_bytes', 256 * 1024**3) + 1,
+            config.get('min_free_bytes', 5 * 1024**3) - pressure['free_bytes'],
+        )
+        registered = set(self.manifest['temporary_artifacts'])
+        candidates = []
+        for task in tasks:
+            if not task.pending_blocks:
+                continue
+            size = 0
+            for path in task.raw_paths.values():
+                for artifact in self._paths(path):
+                    if str(artifact) not in registered:
+                        continue
+                    try: info = artifact.lstat()
+                    except OSError: continue
+                    if stat.S_ISREG(info.st_mode):
+                        size += info.st_size
+            if size:
+                candidates.append((size, task))
+        selected = []
+        for size, task in sorted(candidates, key=lambda item: item[0], reverse=True):
+            selected.append(task)
+            required -= size
+            if required <= 0:
+                return selected
+        return []
+
+    def defer_for_pressure(self, task):
+        self.manifest.setdefault('motion_deferred', {})[task.source['id']] = {
+            'key': task.key, 'blocks': list(task.raw_paths), 'source_context': task.identity['source']}
+        row = motion._failed(task.source, _PRESSURE_REASON)
+        row['coverage'].update(status='not_measured', recovery_command='measure-motion')
+        commit(self.manifest, task.source, row)
+
+    def release(self, task, *, registered_only=False):
+        if registered_only and self.work_dir.resolve() != self.work_dir:
+            return
+        registered = set(self.manifest['temporary_artifacts']) if registered_only else None
         names = set()
         for path in task.raw_paths.values():
             for artifact in self._paths(path):
+                name = str(artifact)
+                if registered_only and name not in registered:
+                    continue
                 try:
+                    if registered_only:
+                        try: info = artifact.lstat()
+                        except FileNotFoundError:
+                            names.add(name)
+                            continue
+                        if not stat.S_ISREG(info.st_mode):
+                            continue
                     artifact.unlink(missing_ok=True)
-                    names.add(str(artifact))
+                    names.add(name)
                 except OSError:
                     continue  # Existing cleanup retains responsibility for registered files.
         self.manifest['temporary_artifacts'] = [
             name for name in self.manifest['temporary_artifacts'] if name not in names]
 
     def _request(self, task):
+        if task.failed_blocks:
+            raise ValueError(f'Motion sample was not completed for block {min(task.failed_blocks)}')
         if task.reusable_blocks_missing_motion:
             raise ValueError('Motion sample is unavailable for an already extracted block')
         if not task.raw_paths:
@@ -195,13 +274,26 @@ class InlineMotion:
         except (ValueError, TypeError, KeyError, OverflowError, RuntimeError) as error:
             return motion._failed(source, str(error)[:1000]), False
 
-    def _submit(self, request):
-        if self._process is None or self._process.poll() is not None:
-            self.close()
-            self._errors = tempfile.TemporaryFile(mode='w+t', encoding='utf-8', dir=self.state)
-            argv = [*self.command, '--sampled-manifest', '-', '--ndjson', '--stream-input']
+    def _start(self):
+        self.close()
+        self._errors = tempfile.TemporaryFile(mode='w+t', encoding='utf-8', dir=self.state)
+        argv = [*self.command, '--sampled-manifest', '-', '--ndjson', '--stream-input']
+        try:
             self._process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                              stderr=self._errors, text=True, encoding='utf-8')
+        except (OSError, ValueError):
+            self.close()
+            raise
+
+    def prestart(self):
+        """Overlap cold VP startup with the first actual media capture."""
+        if self._process is None:
+            try: self._start()
+            except (OSError, ValueError): pass  # The real request can retry startup.
+
+    def _submit(self, request):
+        if self._process is None or self._process.poll() is not None:
+            self._start()
         process = self._process
         expired = Event()
 

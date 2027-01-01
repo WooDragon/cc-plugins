@@ -30,13 +30,15 @@ class MotionBranchTests(unittest.TestCase):
             source = media.probe(path, FFPROBE, root)
             block = source['blocks'][0]
             raw = root / 'motion.gray'
+            status = {}
             first = media.extract_block(FFMPEG, source, block, root / 'baseline', CPU,
                                         audio_output=root / 'baseline.wav', select_before_download=True)
             with patch.object(media, 'command', wraps=media.command) as command:
                 second = media.extract_block(FFMPEG, source, block, root / 'combined', CPU,
                                              audio_output=root / 'combined.wav',
-                                             select_before_download=True, motion_output=raw)
+                                             select_before_download=True, motion_output=raw, motion_status=status)
             self.assertEqual(command.call_count, 1)
+            self.assertTrue(status['complete'])
             self.assertEqual([row['pts'] for row in first], [row['pts'] for row in second])
             self.assertEqual([Path(row['path']).read_bytes() for row in first],
                              [Path(row['path']).read_bytes() for row in second])
@@ -46,6 +48,23 @@ class MotionBranchTests(unittest.TestCase):
             self.assertEqual([round((b - a) * 30) for a, b in zip(seconds, seconds[1:7])],
                              [4, 4, 2, 2, 3, 3])
             self.assertEqual(raw.stat().st_size, 14400 * len(seconds))
+
+            marker = raw.with_suffix('.json')
+            unlink = Path.unlink
+
+            def deny_motion_cleanup(path, *args, **kwargs):
+                if path in (raw, marker):
+                    raise PermissionError('Synthetic motion cleanup permission failure')
+                return unlink(path, *args, **kwargs)
+
+            with patch.object(Path, 'unlink', deny_motion_cleanup):
+                denied = media.extract_block(FFMPEG, source, block, root / 'denied', CPU,
+                                             audio_output=root / 'denied.wav',
+                                             motion_output=raw, motion_status=status)
+            self.assertEqual([row['pts'] for row in first], [row['pts'] for row in denied])
+            self.assertEqual((root / 'baseline.wav').read_bytes(), (root / 'denied.wav').read_bytes())
+            self.assertFalse(status['complete'])
+            self.assertTrue(marker.is_file())
 
             recovered_dir = root / 'recovered'
             extra_frame = recovered_dir / '9999.jpg'

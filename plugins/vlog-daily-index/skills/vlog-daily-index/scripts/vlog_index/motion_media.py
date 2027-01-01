@@ -80,7 +80,11 @@ def write_inventory(path, log, motion_plan):
                                      'samples': samples})
 
 
-def remove_artifacts(path):
-    path.unlink(missing_ok=True)
-    path.with_suffix('.json').unlink(missing_ok=True)
-    path.with_suffix('.json.tmp').unlink(missing_ok=True)
+def remove_artifacts(path, *, best_effort=False):
+    # Remove the commit marker first so an interrupted cleanup cannot present stale bytes.
+    for artifact in (path.with_suffix('.json'), path, path.with_suffix('.json.tmp')):
+        try:
+            artifact.unlink(missing_ok=True)
+        except OSError:
+            if not best_effort:
+                raise

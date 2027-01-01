@@ -192,27 +192,31 @@ def _balanced_select_sum(expressions):
         terms=[f'({terms[i]}+{terms[i+1]})' if i+1<len(terms) else terms[i] for i in range(0,len(terms),2)]
     return terms[0]
 
-def extract_block(ffmpeg, source, block, output_dir, candidate, audio_output=None,preview=None,diagnostics=None,select_before_download=False,coalesce_requests=False,audio_clock=None,*,motion_output=None):
+def extract_block(ffmpeg, source, block, output_dir, candidate, audio_output=None,preview=None,diagnostics=None,select_before_download=False,coalesce_requests=False,audio_clock=None,*,motion_output=None,motion_status=None):
     args = (ffmpeg, source, block, output_dir, candidate, audio_output, preview,
             diagnostics, select_before_download, coalesce_requests, audio_clock)
+    if motion_status is not None:
+        motion_status['complete'] = False
     if motion_output is not None:
         motion_output = Path(motion_output)
-        motion_media.remove_artifacts(motion_output)
         existing_images = set(Path(output_dir).glob('*.jpg'))
         try:
+            motion_media.remove_artifacts(motion_output)
             motion_plan = motion_media.plan(source, block)
             motion_output.parent.mkdir(parents=True, exist_ok=True)
-            return _extract_block(*args, motion_output, motion_plan)
+            return _extract_block(*args, motion_output, motion_plan, motion_status)
         except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
             # Motion is optional. Recover the ordinary evidence if the combined graph fails.
-            motion_media.remove_artifacts(motion_output)
+            if motion_status is not None:
+                motion_status['complete'] = False
+            motion_media.remove_artifacts(motion_output, best_effort=True)
             for path in set(Path(output_dir).glob('*.jpg')) - existing_images:
                 if path.stem.isdecimal():
                     path.unlink(missing_ok=True)
     return _extract_block(*args)
 
 
-def _extract_block(ffmpeg, source, block, output_dir, candidate, audio_output,preview,diagnostics,select_before_download,coalesce_requests,audio_clock,motion_output=None,motion_plan=None):
+def _extract_block(ffmpeg, source, block, output_dir, candidate, audio_output,preview,diagnostics,select_before_download,coalesce_requests,audio_clock,motion_output=None,motion_plan=None,motion_status=None):
     output_dir=Path(output_dir); output_dir.mkdir(parents=True,exist_ok=True)
     offset=source['start_pts']; points=block['samples']; args,download=hardware_args(candidate)
     # Planned decimal rounding must not move an exact final-frame threshold past EOF.
@@ -299,7 +303,10 @@ def _extract_block(ffmpeg, source, block, output_dir, candidate, audio_output,pr
         try:
             motion_media.write_inventory(motion_output, result.stderr, motion_plan)
         except (ValueError, OSError):
-            motion_media.remove_artifacts(motion_output)
+            motion_media.remove_artifacts(motion_output, best_effort=True)
+        else:
+            if motion_status is not None:
+                motion_status['complete'] = True
     if diagnostics:
         from .store import dump
         dump(str(diagnostics)+'.timing.json',{'pid':pid,'ffmpeg_seconds':process_end-process_start,'validation_seconds':time.monotonic()-process_end,'filter':vf,
