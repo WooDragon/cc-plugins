@@ -27,8 +27,10 @@ def extraction_options(m,frame=None):
 def init(args):
     if not 1<=args.vision_concurrency<=6: raise ValueError('vision_concurrency upper bound must be 1..6')
     no_asr=getattr(args,'no_asr',False)
+    align_asr=getattr(args,'align_asr',False)
     if not no_asr and not args.service: raise ValueError('--service is required unless --no-asr is explicit')
     if no_asr and args.service: raise ValueError('--no-asr must not be combined with --service')
+    if no_asr and align_asr: raise ValueError('--align-asr requires a run with ASR enabled')
     source=Path(args.source).resolve()
     if not source.is_dir(): raise FileNotFoundError('Source root unavailable; pause, do not copy sources')
     run_id=args.run_id or dt.datetime.now().strftime('%Y%m%dT%H%M%S')+'-'+digest(str(source))[:8]
@@ -44,6 +46,7 @@ def init(args):
     host=getattr(args,'host','codex'); m['config']['host']=host; m['config']['model_roles']=dict(HOST_MODEL_ROLES[host])
     m['config'].update(supplement_mode='shot_v1',visual_package_mode='block_visual_v1',extraction_pipeline='select_first_v3',ready_package_limit=24,temp_limit_bytes=256*1024**3,min_free_bytes=5*1024**3)
     m['config']['asr_model']=getattr(args,'asr_model',asr.MODEL)
+    if align_asr: m['config']['align_asr']=True
     if getattr(args,'preview_lut_map',None):
         map_file=Path(args.preview_lut_map).resolve(); mapping=read(map_file)
         if not isinstance(mapping,dict) or not all(isinstance(k,str) and isinstance(v,str) for k,v in mapping.items()): raise ValueError('Preview LUT map must contain device:token to local .cube path strings')
@@ -381,8 +384,73 @@ def retry_visual(args):
 def continue_day(args):
     m=load(args)
     if m['config'].get('visual_package_mode')!='block_visual_v1' and len(m['config'].get('media_slots',[]))<=1:
-        return _continue_day_serial(args)
-    return _continue_day_parallel(args)
+        result=_continue_day_serial(args)
+    else: result=_continue_day_parallel(args)
+    if m['config'].get('align_asr') and result['status'] not in ('paused','paused_error','paused_backpressure'):
+        from vlog_index import alignment
+        m=load(args)
+        result['alignment']=alignment.run(m,source_ids=getattr(args,'source_id',None) or (),automatic=True)
+        save(m)
+    return result
+
+
+def align_audio(args):
+    from vlog_index import alignment
+    m=load(args)
+    try:
+        return alignment.run(m,source_ids=args.source_id or (),parent_ids=args.parent_id or (),
+                             limit=args.chunks,reacquire=args.reacquire)
+    finally: save(m)
+
+
+def cut_asr_audio(manifest,blocks,chunk,wav,key):
+    if not manifest['config'].get('align_asr'):
+        return media.cut_audio_blocks(blocks,chunk['start'],chunk['end'],wav)
+    clock={}
+    if not media.cut_audio_blocks(blocks,chunk['start'],chunk['end'],wav,audio_clock=clock): return False
+    manifest.setdefault('asr_prepared_clocks',{})[key]={'clock':clock,'wav_sha256':store.file_hash(wav)}
+    return True
+
+
+def ready_asr_wav(manifest,key,wav,chunk):
+    if not media.valid_audio(wav,chunk['end']-chunk['start']): return False
+    if not manifest['config'].get('align_asr'): return True
+    expected=manifest.get('asr_prepared_clocks',{}).get(key,{}).get('wav_sha256')
+    return expected is not None and store.file_hash(wav)==expected
+
+
+def transcribe_options(manifest,key):
+    if not manifest['config'].get('align_asr'): return {}
+    return {'capture_upload':True,'expected_wav_sha256':manifest['asr_prepared_clocks'][key]['wav_sha256']}
+
+
+def valid_audio_block(manifest,block):
+    if not media.valid_audio(block['path'],block['end']-block['start']): return False
+    if not manifest['config'].get('align_asr'): return True
+    return block.get('wav_sha256') is not None and store.file_hash(block['path'])==block['wav_sha256']
+
+
+def audio_block_record(manifest,wav,block,clock):
+    record={'path':str(wav),'start':block['start'],'end':block['end']}
+    if manifest['config'].get('align_asr'):
+        record['wav_sha256']=store.file_hash(wav)
+        if clock: record['audio_clock']=clock
+    return record
+
+
+def asr_window(source_id,chunk,key,text):
+    return {'id':key,'source_id':source_id,'start':chunk['start'],'end':chunk['end'],
+            'core_start':chunk['core_start'],'core_end':chunk['core_end'],'text':text,
+            'precision':'chunk','overlap_policy':'preserved; boundary repetitions not deleted'}
+
+
+def bind_asr_upload(manifest,segment,wav,result,clock=None):
+    if result.get('upload') is None: return
+    from vlog_index import alignment
+    if clock is None:
+        prepared=manifest.get('asr_prepared_clocks',{}).pop(segment['id'],{})
+        clock=prepared.get('clock',{}) if prepared.get('wav_sha256')==result['upload']['wav_sha256'] else {}
+    alignment.record_upload(manifest,segment,wav,result,clock)
 
 def _continue_day_parallel(args):
     """Bounded FFmpeg device slots, one ASR request, one manifest/SQLite writer."""
@@ -398,22 +466,25 @@ def _continue_day_parallel(args):
     state=State(m['state_dir']); pause=Path(m['state_dir'])/'pause-media.request'; gps_data=read(args.gps) if args.gps else None
     if gps_data: m['gps']={'path':args.gps,'quality':gps_data.get('quality'),'stops':gps_data.get('stops',[]),'gaps':gps_data.get('gaps',[]),'companion_confirmed':True}
     visual=m['config'].get('visual_package_mode')=='block_visual_v1'
+    capture_clock=m['config'].get('align_asr',False)
     contexts=[]; media_jobs=[]; audio_jobs=[]; active={}; stopped=False; last_import=0
     analysed={fid for p in m['packages'] if p['status']=='success' for fid in p['core_frame_ids']}
     def ready_chunks(ctx):
         for job in list(ctx['waiting']):
-            if media.cut_audio_blocks(ctx['audio_blocks'],job['chunk']['start'],job['chunk']['end'],job['wav']):
+            if cut_asr_audio(m,ctx['audio_blocks'],job['chunk'],job['wav'],job['key']):
                 audio_jobs.append(job); ctx['waiting'].remove(job)
     def extract(job,slot):
         source=job['source']; block=job['block']; errors=[]
+        clock_args={'audio_clock':job['audio_clock']} if capture_clock and job['audio_output'] else {}
         if not job['need_frames']:
-            media.extract_audio(m['config']['ffmpeg'],source,block['start'],block['end'],job['audio_output']); return [],errors
+            media.extract_audio(m['config']['ffmpeg'],source,block['start'],block['end'],job['audio_output'],**clock_args); return [],errors
         primary=slots[slot]; candidates=[primary]
         if primary['backend']=='qsv': candidates.append({'backend':'d3d11va','adapter':primary['adapter']})
         if primary['backend']!='cpu': candidates.append({'backend':'cpu','adapter':None})
         directory=Path(m['temp_dir'])/'frames'/source['id']/f'b{block["index"]:03}'
         for candidate in candidates:
-            try: return media.extract_block(m['config']['ffmpeg'],source,block,directory,candidate,audio_output=job['audio_output'],preview=source.get('preview'),**extraction_options(m)),errors
+            if clock_args: job['audio_clock'].clear()
+            try: return media.extract_block(m['config']['ffmpeg'],source,block,directory,candidate,audio_output=job['audio_output'],preview=source.get('preview'),**clock_args,**extraction_options(m)),errors
             except media.SamplingPlanError: raise
             except Exception as error: errors.append({'source':source['id'],'block':block['index'],'hardware':candidate,'error':str(error)})
         raise RuntimeError(json.dumps(errors,ensure_ascii=False))
@@ -422,7 +493,7 @@ def _continue_day_parallel(args):
             source['preview']=checked_preview(m,source); plan=asr.audio_plan(source)
             entry=m['transcription'].setdefault(source['id'],{'status':plan['status'],'precision':'chunk','segments':[]})
             blocks=m.setdefault('audio_blocks',{}).setdefault(source['id'],[])
-            blocks[:]=[b for b in blocks if media.valid_audio(b['path'],b['end']-b['start'])]
+            blocks[:]=[b for b in blocks if valid_audio_block(m,b)]
             ctx={'source':source,'plan':plan,'entry':entry,'audio_blocks':blocks,'waiting':[],'media_remaining':0,'finished':False,'chunk_keys':set()}; contexts.append(ctx)
             if not plan['chunks']: entry.update(status=plan['status'],requests=0)
             for chunk in plan['chunks']:
@@ -434,7 +505,7 @@ def _continue_day_parallel(args):
                 directory=Path(m['temp_dir'])/'audio'/source['id']; directory.mkdir(parents=True,exist_ok=True)
                 wav=directory/(key+'.wav'); raw=directory/(key+'.stream.json'); m['temporary_artifacts']+=list(map(str,(wav,raw)))
                 job={'ctx':ctx,'chunk':chunk,'key':key,'wav':wav,'raw':raw}
-                (audio_jobs if media.valid_audio(wav,chunk['end']-chunk['start']) else ctx['waiting']).append(job)
+                (audio_jobs if ready_asr_wav(m,key,wav,chunk) else ctx['waiting']).append(job)
             entry['segments'].sort(key=lambda s:(s['start'],s['end'],s['id']))
             for block in source['blocks']:
                 key=media.extraction_key(source,block,source['preview'],m['config'].get('extraction_pipeline')); cache=state.get(key)
@@ -448,13 +519,14 @@ def _continue_day_parallel(args):
                     if reusable: work.update(start=max(block['start'],min(c['start'] for c in affected)),end=min(block['end'],max(c['end'] for c in affected)))
                     audio_output=Path(m['temp_dir'])/'audio'/source['id']/f'block-{block["index"]}-{work["start"]:.6f}-{work["end"]:.6f}.wav'
                     audio_output.parent.mkdir(parents=True,exist_ok=True); m['temporary_artifacts'].append(str(audio_output))
-                    if media.valid_audio(audio_output,work['end']-work['start']):
+                    block_ready=any(b['path']==str(audio_output) for b in blocks) if capture_clock else media.valid_audio(audio_output,work['end']-work['start'])
+                    if block_ready:
                         record={'path':str(audio_output),'start':work['start'],'end':work['end']}
-                        if record not in blocks: blocks.append(record)
+                        if not any(b['path']==record['path'] for b in blocks): blocks.append(record)
                         audio_output=None
                 if not reusable or audio_output:
                     work_key=key if not reusable else digest({'audio_block':source['id'],'start':work['start'],'end':work['end'],'version':1})
-                    media_jobs.append({'ctx':ctx,'source':source,'block':work,'original_block':block,'key':work_key,'need_frames':not reusable,'audio_output':audio_output}); ctx['media_remaining']+=1
+                    media_jobs.append({'ctx':ctx,'source':source,'block':work,'original_block':block,'key':work_key,'need_frames':not reusable,'audio_output':audio_output,'audio_clock':{}}); ctx['media_remaining']+=1
             ready_chunks(ctx)
         m['status']='running'; m['queue_state']={'effective_media_slots':slots,'asr_concurrency':1}; save(m)
         with ThreadPoolExecutor(max_workers=len(slots)) as media_pool,ThreadPoolExecutor(max_workers=1) as asr_pool:
@@ -471,7 +543,7 @@ def _continue_day_parallel(args):
                 # Existing local audio may drain during disk/ready backpressure, but never after explicit pause/error.
                 audio_allowed=not stopped or m['status']=='paused_backpressure'
                 if audio_allowed and audio_jobs and not any(kind=='audio' for kind,_,_ in active.values()):
-                    job=audio_jobs.pop(0); state.put(job['key'],'asr','running',job['chunk']); active[asr_pool.submit(client.transcribe,job['wav'],job['raw'])]=('audio',job,None)
+                    job=audio_jobs.pop(0); state.put(job['key'],'asr','running',job['chunk']); active[asr_pool.submit(client.transcribe,job['wav'],job['raw'],**transcribe_options(m,job['key']))]=('audio',job,None)
                 busy={slot for kind,_,slot in active.values() if kind=='media'}
                 for slot in range(len(slots)):
                     if not stopped and slot not in busy and media_jobs:
@@ -487,7 +559,8 @@ def _continue_day_parallel(args):
                         state.put(job['key'],'asr' if kind=='audio' else 'media','unknown' if isinstance(error,asr.UnknownServerState) else 'failed',{'error':str(error)})
                         m.setdefault('run_errors',[]).append({'source':source['id'],'stage':kind,'error':str(error)}); stopped=True; m['status']='paused_error'; save(m); continue
                     if kind=='audio':
-                        chunk=job['chunk']; segment={'id':job['key'],'source_id':source['id'],'start':chunk['start'],'end':chunk['end'],'core_start':chunk['core_start'],'core_end':chunk['core_end'],'text':result['text'],'precision':'chunk','overlap_policy':'preserved; boundary repetitions not deleted'}
+                        segment=asr_window(source['id'],job['chunk'],job['key'],result['text'])
+                        bind_asr_upload(m,segment,job['wav'],result)
                         state.put(job['key'],'asr','success',segment)
                         if not any(s['id']==segment['id'] for s in ctx['entry']['segments']): ctx['entry']['segments'].append(segment)
                         ctx['entry']['segments'].sort(key=lambda s:(s['start'],s['end'],s['id']))
@@ -497,7 +570,7 @@ def _continue_day_parallel(args):
                         ids={f['id'] for f in frames}; m['frames']=[f for f in m['frames'] if f['id'] not in ids]+frames
                         m['temporary_artifacts'] += [f['path'] for f in frames]; m.setdefault('media_errors',[]).extend(errors)
                         if job['audio_output']:
-                            record={'path':str(job['audio_output']),'start':job['block']['start'],'end':job['block']['end']}
+                            record=audio_block_record(m,job['audio_output'],job['block'],job['audio_clock'])
                             if record not in ctx['audio_blocks']: ctx['audio_blocks'].append(record)
                         state.put(job['key'],'media','success',{'frames':frames,'audio':str(job['audio_output']) if job['audio_output'] else None}); ctx['media_remaining']-=1
                         ready_chunks(ctx)
@@ -536,16 +609,19 @@ def _continue_day_serial(args):
         client=asr.ASRClient(m['config']['asr_service'],protocol=protocol,concurrency=1,model=m['config']['asr_model']); client.preflight()
     if m.get('status')=='paused_error': m['status']='running'; save(m)
     pause=Path(m['state_dir'])/'pause-media.request'
+    capture_clock=m['config'].get('align_asr',False)
     def media_worker(source,job):
-        block,_,need_frames,audio_output=job
+        block,_,need_frames,audio_output,clock=job
+        clock_args={'audio_clock':clock} if capture_clock and audio_output else {}
         if not need_frames:
-            media.extract_audio(m['config']['ffmpeg'],source,block['start'],block['end'],audio_output)
+            media.extract_audio(m['config']['ffmpeg'],source,block['start'],block['end'],audio_output,**clock_args)
             return [],[]
         errors=[]; directory=Path(m['temp_dir'])/'frames'/source['id']/f'b{block["index"]:03}'
         candidates=media.hardware_candidates(m['hardware']['adapters']); current=m['hardware']['selected']
         begin=next((i for i,c in enumerate(candidates) if c==current),0)
         for candidate in candidates[begin:]:
-            try: return media.extract_block(m['config']['ffmpeg'],source,block,directory,candidate,audio_output=audio_output,preview=source.get('preview'),**extraction_options(m)),errors
+            if clock_args: clock.clear()
+            try: return media.extract_block(m['config']['ffmpeg'],source,block,directory,candidate,audio_output=audio_output,preview=source.get('preview'),**clock_args,**extraction_options(m)),errors
             except media.SamplingPlanError: raise
             except Exception as e: errors.append({'source':source['id'],'block':block['index'],'hardware':candidate,'error':str(e)})
         raise RuntimeError(json.dumps(errors,ensure_ascii=False))
@@ -557,7 +633,7 @@ def _continue_day_serial(args):
                 plan=asr.audio_plan(source); entry=m['transcription'].setdefault(source['id'],{'status':plan['status'],'precision':'chunk','segments':[]})
                 audio_jobs=[]; waiting_audio=[]; media_jobs=[]
                 audio_blocks=m.setdefault('audio_blocks',{}).setdefault(source['id'],[])
-                audio_blocks[:]=[b for b in audio_blocks if media.valid_audio(b['path'],b['end']-b['start'])]
+                audio_blocks[:]=[b for b in audio_blocks if valid_audio_block(m,b)]
                 if not plan['chunks']: entry.update(status=plan['status'],requests=0)
                 for chunk in plan['chunks']:
                     key=asr.chunk_key(source['id'],chunk,m['config']['asr_model'],protocol)
@@ -569,7 +645,7 @@ def _continue_day_serial(args):
                     wav=directory/(key+'.wav'); raw=directory/(key+'.stream.json')
                     m['temporary_artifacts']+=list(map(str,(wav,raw))); save(m)
                     job=(chunk,key,wav,raw)
-                    if media.valid_audio(wav,chunk['end']-chunk['start']): audio_jobs.append(job)
+                    if ready_asr_wav(m,key,wav,chunk): audio_jobs.append(job)
                     else: waiting_audio.append(job)
                 for block in source['blocks']:
                     key=media.extraction_key(source,block,source['preview'],m['config'].get('extraction_pipeline'))
@@ -584,22 +660,23 @@ def _continue_day_serial(args):
                             work_block['start']=max(block['start'],min(c['start'] for c in affected)); work_block['end']=min(block['end'],max(c['end'] for c in affected))
                         audio_output=Path(m['temp_dir'])/'audio'/source['id']/f'block-{block["index"]}-{work_block["start"]:.6f}-{work_block["end"]:.6f}.wav'
                         audio_output.parent.mkdir(parents=True,exist_ok=True); m['temporary_artifacts'].append(str(audio_output))
-                        if media.valid_audio(audio_output,work_block['end']-work_block['start']):
+                        block_ready=any(b['path']==str(audio_output) for b in audio_blocks) if capture_clock else media.valid_audio(audio_output,work_block['end']-work_block['start'])
+                        if block_ready:
                             record={'path':str(audio_output),'start':work_block['start'],'end':work_block['end']}
-                            if record not in audio_blocks: audio_blocks.append(record)
+                            if not any(b['path']==record['path'] for b in audio_blocks): audio_blocks.append(record)
                             audio_output=None
                     if need_frames or audio_output:
                         work_key=key if need_frames else digest({'audio_block':source['id'],'start':work_block['start'],'end':work_block['end'],'version':1})
-                        media_jobs.append((work_block,work_key,need_frames,audio_output))
+                        media_jobs.append((work_block,work_key,need_frames,audio_output,{}))
                 def ready_local_chunks():
                     for job in list(waiting_audio):
-                        if media.cut_audio_blocks(audio_blocks,job[0]['start'],job[0]['end'],job[2]): audio_jobs.append(job); waiting_audio.remove(job)
+                        if cut_asr_audio(m,audio_blocks,job[0],job[2],job[1]): audio_jobs.append(job); waiting_audio.remove(job)
                 ready_local_chunks()
                 save(m); active={}; stopped=False
                 while audio_jobs or waiting_audio or media_jobs or active:
                     if pause.exists(): stopped=True
                     if not stopped and not any(kind=='audio' for kind,_ in active.values()) and audio_jobs:
-                        job=audio_jobs.pop(0); state.put(job[1],'asr','running',job[0]); active[asr_pool.submit(client.transcribe,job[2],job[3])]=('audio',job)
+                        job=audio_jobs.pop(0); state.put(job[1],'asr','running',job[0]); active[asr_pool.submit(client.transcribe,job[2],job[3],**transcribe_options(m,job[1]))]=('audio',job)
                     if not stopped and not any(kind=='media' for kind,_ in active.values()) and media_jobs:
                         job=media_jobs.pop(0); state.put(job[1],'media','running',{'source_id':source['id'],'block':job[0]}); active[media_pool.submit(media_worker,source,job)]=('media',job)
                     if not active:
@@ -613,8 +690,9 @@ def _continue_day_serial(args):
                             state.put(job[1],'asr' if kind=='audio' else 'media','unknown' if isinstance(e,asr.UnknownServerState) else 'failed',{'error':str(e)})
                             m.setdefault('run_errors',[]).append({'source':source['id'],'stage':kind,'error':str(e)}); stopped=True; entry['status']='paused'; m['status']='paused_error'; save(m); continue
                         if kind=='audio':
-                            chunk,key,_,_=job
-                            segment={'id':key,'source_id':source['id'],'start':chunk['start'],'end':chunk['end'],'core_start':chunk['core_start'],'core_end':chunk['core_end'],'text':result['text'],'precision':'chunk','overlap_policy':'preserved; boundary repetitions not deleted'}
+                            chunk,key,wav,_=job
+                            segment=asr_window(source['id'],chunk,key,result['text'])
+                            bind_asr_upload(m,segment,wav,result)
                             state.put(key,'asr','success',segment)
                             if not any(s['id']==key for s in entry['segments']): entry['segments'].append(segment)
                             print(json.dumps({'asr_source':source['relative_path'],'chunk':chunk['index'],'complete':True},ensure_ascii=False),flush=True)
@@ -624,7 +702,7 @@ def _continue_day_serial(args):
                             known={f['id'] for f in frames}; m['frames']=[f for f in m['frames'] if f['id'] not in known]+frames
                             m['temporary_artifacts'] += [f['path'] for f in frames]; m.setdefault('media_errors',[]).extend(errors)
                             if job[3]:
-                                record={'path':str(job[3]),'start':job[0]['start'],'end':job[0]['end']}
+                                record=audio_block_record(m,job[3],job[0],job[4])
                                 if record not in audio_blocks: audio_blocks.append(record)
                             state.put(job[1],'media','success',{'frames':frames,'audio':str(job[3]) if job[3] else None})
                             ready_local_chunks()
@@ -697,6 +775,7 @@ def audio(args):
     client=asr.ASRClient(m['config']['asr_service'],protocol=protocol,model=m['config']['asr_model'])
     if args.acknowledge: client.acknowledge_terminal(args.acknowledge); return {'acknowledged':True}
     client.preflight(); state=State(m['state_dir']); processed=0
+    capture_clock=m['config'].get('align_asr',False) and not args.discover
     try:
         for source in selected_sources(m,args):
             plan=asr.audio_plan(source); entry=m['transcription'].setdefault(source['id'],{'status':plan['status'],'precision':'chunk','segments':[]})
@@ -709,14 +788,21 @@ def audio(args):
                     continue
                 directory=Path(m['temp_dir'])/'audio'/source['id']; directory.mkdir(parents=True,exist_ok=True)
                 wav=directory/(key+'.wav'); raw=directory/(key+'.stream.json')
-                media.extract_audio(m['config']['ffmpeg'],source,chunk['start'],chunk['end'],wav)
+                clock={}
+                media.extract_audio(m['config']['ffmpeg'],source,chunk['start'],chunk['end'],wav,
+                                    **({'audio_clock':clock} if capture_clock else {}))
+                signature={}
+                if capture_clock:
+                    if not media.unchanged(source): raise ValueError('Source changed during audio extraction')
+                    signature={'capture_upload':True,'expected_wav_sha256':store.file_hash(wav)}
                 m['temporary_artifacts']+=list(map(str,(wav,raw))); save(m)
                 state.put(key,'asr','running',chunk)
-                try: result=client.transcribe(wav,raw,discover=args.discover)
+                try: result=client.transcribe(wav,raw,discover=args.discover,**signature)
                 except Exception as e:
                     state.put(key,'asr','unknown' if isinstance(e,asr.UnknownServerState) else 'failed',{'error':str(e)}); entry['status']='paused'; save(m); raise
                 if args.discover: state.put(key,'asr','protocol_pending',result); return result
-                segment={'id':key,'source_id':source['id'],'start':chunk['start'],'end':chunk['end'],'core_start':chunk['core_start'],'core_end':chunk['core_end'],'text':result['text'],'precision':'chunk','overlap_policy':'preserved; boundary repetitions not deleted'}
+                segment=asr_window(source['id'],chunk,key,result['text'])
+                bind_asr_upload(m,segment,wav,result,clock)
                 state.put(key,'asr','success',segment); entry['segments'].append(segment); save(m); processed+=1
                 if args.chunks and processed>=args.chunks: return {'processed_chunks':processed,'paused_at_batch_boundary':True}
             entry['status']='success'; save(m)
@@ -997,12 +1083,22 @@ def asr_json_sample(args):
     wav=Path(m['temp_dir'])/'asr-verification'/source['id']/(digest(chunk)+'.wav')
     wav.parent.mkdir(parents=True,exist_ok=True)
     raw=Path(m['state_dir'])/'asr-json-sample.json'
-    if not media.valid_audio(wav,chunk['end']-chunk['start']): media.extract_audio(m['config']['ffmpeg'],source,chunk['start'],chunk['end'],wav)
+    capture_clock=m['config'].get('align_asr',False)
+    clock={}
+    if capture_clock or not media.valid_audio(wav,chunk['end']-chunk['start']):
+        media.extract_audio(m['config']['ffmpeg'],source,chunk['start'],chunk['end'],wav,
+                            **({'audio_clock':clock} if capture_clock else {}))
+    signature={}
+    if capture_clock:
+        if not media.unchanged(source): raise ValueError('Source changed during ASR sample extraction')
+        signature={'capture_upload':True,'expected_wav_sha256':store.file_hash(wav)}
     if str(wav) not in m['temporary_artifacts']: m['temporary_artifacts'].append(str(wav))
     save(m)
     client=asr.ASRClient(m['config']['asr_service'],model=m['config']['asr_model']); client.preflight()
-    result=client.transcribe(wav,raw,stream=False)
-    m['asr_json_sample']={'source_id':source['id'],'chunk':chunk,'model':m['config']['asr_model'],'service':m['config']['asr_service'],'result':result,'wav':str(wav),'complete':True}; save(m)
+    result=client.transcribe(wav,raw,stream=False,**signature)
+    m['asr_json_sample']={'source_id':source['id'],'chunk':chunk,'model':m['config']['asr_model'],'service':m['config']['asr_service'],'result':result,'wav':str(wav),'complete':True}
+    if clock: m['asr_json_sample']['audio_clock']=clock
+    save(m)
     return {'raw_output':str(raw),'wav':str(wav),'source_id':source['id'],'complete':True,'adopt_after_stream_verification':True}
 
 def recover_json_sample(m, args, protocol, state):
@@ -1086,7 +1182,7 @@ def adopt_json_sample(args):
                       or proof['configured_service'] != m['config']['asr_service']):
             raise ValueError('The recovered sample is bound to a different protocol or service configuration')
         key=asr.chunk_key(sample['source_id'],sample['chunk'],sample['model'],protocol)
-        chunk=sample['chunk']; segment={'id':key,'source_id':sample['source_id'],'start':chunk['start'],'end':chunk['end'],'core_start':chunk['core_start'],'core_end':chunk['core_end'],'text':sample['result']['text'],'precision':'chunk','overlap_policy':'preserved; boundary repetitions not deleted'}
+        segment=asr_window(sample['source_id'],sample['chunk'],key,sample['result']['text'])
         entry=m['transcription'].setdefault(sample['source_id'],{'status':'pending','segments':[]})
         existing=next((s for s in entry['segments'] if s['id']==key),None)
         cached=state.get(key)
@@ -1095,6 +1191,7 @@ def adopt_json_sample(args):
             raise ValueError('Recovery conflicts with an existing successful ASR result')
         if not cached or cached['status']!='success' or cached['payload']!=segment:
             state.put(key,'asr','success',segment)
+        bind_asr_upload(m,segment,sample['wav'],sample['result'],sample.get('audio_clock',{}))
         if not existing: entry['segments'].append(segment)
         sample.setdefault('adoption_evidence',args.reason)
         sample['adopted_cache_key']=key
@@ -1157,6 +1254,13 @@ def final_review_package(args):
     package['revision_baseline']={'base_revision':m.get('revision',1),'base_daily_sha256':digest(daily),'targets':[{'category':category,'number':n,'expected_sha256':digest(item)} for category in ('events','interest_points') for n,item in enumerate(daily[category],1)]}
     package['revision_baseline']['visual_changes']=[{'review_id':entry['review_id'],'change_sha256':digest(entry['change'])} for entry in daily.get('visual_changes') or []]
     package.update(video_requests=m.get('video_requests',[]),video_observations=m.get('video_observations',[]),review_revision=m.get('review_revision'),evidence_frames=m.get('frames',[])+m.get('supplemental_frames',[]),transcriptions=m.get('transcription',{}),validated_records=[read(state/'analysis'/(p['id']+'.json')) for p in m['packages'] if p['status']=='success'])
+    if 'utterances' in m:
+        sentences=[row for rows in m['utterances'].values() for row in rows]
+        package['utterance_coverage']={'sentences':len(sentences),
+                                       'service_segment':sum(row['precision']=='service_segment' for row in sentences),
+                                       'chunk':sum(row['precision']=='chunk' for row in sentences),
+                                       'text_needs_review':sum(row.get('text_status')=='needs_review' for row in sentences)}
+        package['instructions']+=' 句级转写见待发布的 AI_音频转写.json。对齐时间是源内定位；异文须参考原音和对应父块。'
     package['instructions']+=' 先独立阅读已有证据再对照草稿；双向纠错查漏、考虑竞争解释、检查拆并和检索可用性，分开直接观察与推断。仅为会改变检索结论的具体问题升级证据：已有帧/ASR→已有补帧→最短原片。依运行时实际能力读取，记录实际范围和模态；文本/图像宿主保留无法确认的连续动作，不虚报视频或音频已读，不重开已完成补帧队列。'
     package['package_id']=digest(package)[:24]; path=state/'final-review.package.json'; dump(path,package)
     template={'reviewer':'ROOT','package_id':package['package_id'],'conclusion':'pending','reason':'TODO','checked_dimensions':[],'issues':[],'remaining_unknowns':[],'blocking_remaining':None}
@@ -1168,6 +1272,9 @@ def final_review_package(args):
 
 def render(args):
     m=load(args)
+    if m['config'].get('align_asr'):
+        from vlog_index import alignment
+        alignment.require_finished(m)
     if m['config'].get('asr_disabled'):
         no_asr_mode(m)
         m['asr_service_state']={'status':'not_applicable_no_audio'}
@@ -1200,7 +1307,11 @@ def approve_final(args):
     m=load(args); result=report.approve_final(m,Path(m['state_dir'])/'final',args.reviewer,args.reason,read(args.review_result)); save(m); return result
 
 def cleanup(args):
-    m=load(args); removed=cleanup_registered(m['temp_dir'],m); m['cleanup']={'removed':len(removed),'complete':True}; save(m); return m['cleanup']
+    m=load(args)
+    if m['config'].get('align_asr'):
+        from vlog_index import alignment
+        alignment.require_finished(m)
+    removed=cleanup_registered(m['temp_dir'],m); m['cleanup']={'removed':len(removed),'complete':True}; save(m); return m['cleanup']
 
 def naming_plan(args):
     return store.naming_plan(load(args),read(args.config),args.library_root,args.index,args.state)
@@ -1219,6 +1330,7 @@ def main():
     parser=argparse.ArgumentParser(); sub=parser.add_subparsers(dest='action',required=True)
     p=sub.add_parser('init'); p.add_argument('--source',required=True); p.add_argument('--state',required=True); p.add_argument('--temp',default=str(Path(os.environ.get('TEMP','/tmp'))/'vlog-index')); p.add_argument('--run-id'); p.add_argument('--date'); p.add_argument('--ffmpeg',required=True); p.add_argument('--ffprobe',required=True); p.add_argument('--service'); p.add_argument('--no-asr',action='store_true',help='Permit no ASR endpoint only when every selected source is ffprobe-confirmed without audio'); p.add_argument('--host',choices=tuple(HOST_MODEL_ROLES),default='codex',help='Host runtime that dispatches the Agents; selects model_roles'); p.add_argument('--vision-concurrency',type=int,default=6,help='Dynamic host vision upper bound; actual free host capacity still applies')
     p.add_argument('--asr-model',default=asr.MODEL,help='Exact service model id; also part of the ASR cache key'); p.add_argument('--preview-lut-map',help='JSON mapping device:Log-token to explicitly matched local .cube files')
+    p.add_argument('--align-asr',action='store_true',help='Keep upload time evidence and batch forced alignment of Chinese ASR after transcription')
     funcs={'init':init,'hardware':hardware,'prepare':prepare,'packages':packages,'import-results':import_results,'continue-day':continue_day,'decide-supplement':decide_supplement,'supplement':supplement,'audio':audio,'daily-package':daily_package,'gps-review-package':gps_review_package,'attach-itinerary':attach_itinerary,'geography-package':geography_package,'import-geography':import_geography,'review-frames':review_frames,'render':render,'approve-final':approve_final,'publish':publish,'cleanup':cleanup,'status':lambda a:report.coverage(load(a))}
     funcs.update({'map-lookup':map_lookup,'subject-targets':subject_targets,'gps-build':gps_build,'configure-source':configure_source,'asr-json-sample':asr_json_sample,'adopt-json-sample':adopt_json_sample})
     funcs.update({'attach-review-context':attach_review_context,'final-review-package':final_review_package})
@@ -1227,6 +1339,7 @@ def main():
     funcs.update({'configure-concurrency':configure_concurrency,'vision-queue':vision_queue})
     funcs.update({'vision-work':vision_work.run})
     funcs.update({'retry-visual':retry_visual,'accept-dynamic':accept_dynamic,'shot-work':shot_work_action})
+    funcs['align-audio']=align_audio
     for name in funcs:
         if name=='init': continue
         p=sub.add_parser(name); p.add_argument('--state',required=True); p.add_argument('--source-id',action='append')
@@ -1243,6 +1356,10 @@ def main():
         if name=='approve-final': p.add_argument('--reviewer',choices=('ROOT',),required=True); p.add_argument('--reason',required=True); p.add_argument('--review-result',required=True)
         if name=='import-results': p.add_argument('--refresh',action='store_true',help='Revalidate an explicitly corrected existing result')
         if name=='continue-day': p.add_argument('--protocol'); p.add_argument('--gps'); p.add_argument('--garmin-companion',action='append')
+        if name=='align-audio':
+            p.add_argument('--parent-id',action='append',help='Limit alignment to these saved ASR window IDs')
+            p.add_argument('--chunks',type=int,help='Maximum number of new alignment results to process')
+            p.add_argument('--reacquire',action='store_true',help='Re-extract only selected saved windows where upload WAV/clock is missing')
         if name=='gps-review-package': p.add_argument('--gps',required=True); p.add_argument('--reason',required=True,help='Evidence confirming the supplied Garmin track accompanies this trip')
         if name=='attach-itinerary': p.add_argument('--itinerary',required=True); p.add_argument('--map-evidence')
         if name=='geography-package': p.add_argument('--daily',required=True); p.add_argument('--research-evidence',help='Sourced research notes; candidates remain subject to dedicated geography Agent review')
@@ -1294,5 +1411,7 @@ def main():
         manifest=Path(args.state)/'manifest.json'
         paused_error=args.action!='status' and manifest.exists() and read(manifest).get('status')=='paused_error'
     print(json.dumps(result,ensure_ascii=False,indent=2),flush=True)
-    if paused_error: sys.exit(2)
+    alignment_unknown=(args.action=='align-audio' and result.get('status')=='unknown'
+                       or args.action=='continue-day' and result.get('alignment',{}).get('status')=='unknown')
+    if paused_error or alignment_unknown: sys.exit(2)
 if __name__=='__main__': main()

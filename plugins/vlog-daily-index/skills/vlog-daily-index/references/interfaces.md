@@ -58,6 +58,23 @@ vlog_daily_index.py continue-day --state LOCAL_STATE --gps GPS_JSON
 
 已实测一种非diarize流式协议：`terminal_field=is_final`、`terminal_value=true`、`text_field=text`、`text_mode=deltas_before_final`、`precision=chunk`。末条text为空但is_final=true，全文来自此前增量，完整读至结束再提交；增量start/end未表现为可靠音频词时码。核实终止后用`adopt-json-sample --protocol FILE --reason EVIDENCE`导入成功缓存。此前误将完整非流式NDJSON交给流式解析器的旧运行，按[恢复](recovery.md#复用曾被旧解析器拒绝的非流式样本)处理。
 
+## 中文句级对齐
+
+有声新运行可给现有 `init` 命令加 `--align-asr`。`continue-day` 完成转写后沿同服务的单请求队列处理已成功的中文转写。默认初始化和旧运行按原流程，不发起额外对齐请求。对齐与 ASR 发往同一服务。仅在该服务支持 [stt_proxy 强制对齐协议](https://github.com/WooDragon/stt_proxy/blob/476cad286d8e8ddc636cca63689bb38897377f70/docs/operations.md#L201-L253) 且该次音频允许发送时启用。
+
+请求用原上传 WAV 和对应完整原文，设置 `model=mlx-community/Qwen3-ForcedAligner-0.6B-8bit`、`language=Chinese`、`stream=false` 和 `diarize=false`。响应为完整的单行 NDJSON，`items` 附相对 WAV 零点的起止。对齐结果按音频与原文身份缓存，从 WAV 样本时钟映射到源播放秒。缺时码、回指歧义或跨块冲突按受影响的句标记复核。文本内容可另行复听核验。传输状态未知时使用与普通 ASR 相同的全局 gate 和恢复入口。
+
+手动对齐或有界补齐旧运行时，在已确认的状态副本中指定批次和目标。优先用可核验的原 WAV，下列第二个命令仅用于授权重新从原片提取同段的情况。
+
+```text
+vlog_daily_index.py align-audio --state LOCAL_STATE --source-id SOURCE_ID --chunks 1
+vlog_daily_index.py align-audio --state LOCAL_STATE --parent-id PARENT_ID --reacquire
+```
+
+`AI_音频转写.json` 可选的 `utterances` 以 `source_id` 分组。每句保留独立 ID 和对应的父转写证据 ID。`precision=service_segment` 为已映射句时码，`precision=chunk` 使用整父块范围。粗句可能附有 `anchors`，保存可定位的部分原文和对应源秒，供复听。字符区间是原句的 Unicode 代码点半开区间。`review_reasons` 和 `text_status` 提供时码或文本复核线索。源历史转写和证据 ID 保留。对正式三成果的改动仍走渲染、终审、发布和回读，再刷新 DuckDB。见[恢复](recovery.md#定向补齐旧转写的句时码)和[检索](query.md)。
+
+## 视觉包与结果
+
 视觉包：`package_id`、`source`、`core_frame_ids`、`frames`（含必要边界上下文）、`transcripts`、`gps`、`interval`、`result_schema`、`result_path`。新模式另有`visual_package_mode/transcript_policy`且transcripts为空；完整独立ASR仍交语义Agent。帧ID和时间不可改写；所有图片实际读取后回传，GPS只允许引用提供的记录。
 
 结果遵循包内 JSON Schema。顶层：`package_id, analysed_frame_ids, observations, events, interest_points, supplemental_requests, summary`。每个 observation 用合法来源/开始/结束/description/evidence_ids 覆盖全部核心帧；每个 finding 包含 title/type/reason/confidence/priority/needs_review/clips/location。clip含 source_id/start/end/precision/evidence_ids。事实引用必须可核验；priority与confidence分开；无明显事件可写明确观察并给空events/interest_points。

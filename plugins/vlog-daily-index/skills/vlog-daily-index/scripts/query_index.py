@@ -13,9 +13,10 @@ from pathlib import Path, PurePosixPath
 import re
 import sys
 
-from vlog_index.store import NAMING_INDEX_COLUMNS, digest, publication_snapshot, read, current_visual_changes
+from vlog_index.store import NAMING_INDEX_COLUMNS, digest, publication_bytes, publication_snapshot, read, current_visual_changes
 
-TABLES = ('dit', 'sources', 'findings', 'clips', 'transcripts')
+TABLES = ('dit', 'sources', 'findings', 'clips', 'transcripts', 'transcript_utterances')
+PUBLICATION_PARSER = 'query-parser-utterances-v2'
 
 
 def canonical_relative(value):
@@ -76,6 +77,9 @@ def connect(path, readonly=False):
             source_id VARCHAR, start_s DOUBLE, end_s DOUBLE, precision VARCHAR, evidence VARCHAR);
         CREATE TABLE IF NOT EXISTS transcripts(scope VARCHAR, source_id VARCHAR, segment_no INTEGER,
             start_s DOUBLE, end_s DOUBLE, precision VARCHAR, text VARCHAR, evidence VARCHAR, data VARCHAR);
+        CREATE TABLE IF NOT EXISTS transcript_utterances(scope VARCHAR, source_id VARCHAR, utterance_no INTEGER,
+            utterance_id VARCHAR, parent_id VARCHAR, parent_ids VARCHAR[], start_s DOUBLE, end_s DOUBLE,
+            precision VARCHAR, text VARCHAR, data VARCHAR);
         CREATE OR REPLACE VIEW media AS SELECT
             s.scope AS analysis_scope, d.scope AS dit_scope, s.source_id,
             coalesce(s.library,d.library) AS library, coalesce(s.relative_path,d.relative_path) AS relative_path,
@@ -100,7 +104,12 @@ def connect(path, readonly=False):
             m.archival_date,m.run_id,m.revision,m.dit_status,m.analysis_status,m.stale,
             m.analysis_last_success AS last_success,
             m.publication,m.dit_index,m.analysis_last_success,m.dit_last_success
-        FROM transcripts t JOIN media m ON m.analysis_scope=t.scope AND m.source_id=t.source_id;''')
+        FROM transcripts t JOIN media m ON m.analysis_scope=t.scope AND m.source_id=t.source_id;
+        CREATE OR REPLACE VIEW utterances AS SELECT u.*,m.library,m.relative_path,m.original_path,
+            m.archival_date,m.run_id,m.revision,m.dit_status,m.analysis_status,m.stale,
+            m.analysis_last_success AS last_success,
+            m.publication,m.dit_index,m.analysis_last_success,m.dit_last_success
+        FROM transcript_utterances u JOIN media m ON m.analysis_scope=u.scope AND m.source_id=u.source_id;''')
     except Exception:
         db.close(); raise
     return db
@@ -207,8 +216,14 @@ def interval(value):
     return start, end, value['precision']
 
 
-def publication_rows(root, location):
-    snap = publication_snapshot(location); index = snap['index']; transcript = snap['transcript']
+def publication_rows(root, location, previous=None):
+    candidate = publication_bytes(location)
+    byte_digest = candidate[2]
+    checksum = digest([PUBLICATION_PARSER, byte_digest])
+    if previous == checksum:
+        return checksum, None
+    snap = publication_snapshot(location, candidate=candidate)
+    index, transcript = snap['index'], snap['transcript']
     if index.get('archival_date') is not None:
         if not isinstance(index['archival_date'],str): raise ValueError('Invalid publication date')
         dt.date.fromisoformat(index['archival_date'])
@@ -272,7 +287,10 @@ def publication_rows(root, location):
     if not isinstance(geography,dict) or not isinstance(geography.get('associations',[]),list): raise ValueError('Invalid geography structure')
     for association in geography.get('associations',[]):
         if not isinstance(association,dict) or not isinstance(association.get('finding_key'),str): raise ValueError('Invalid geography association')
-    return snap['digest'], (index, transcript, sources)
+    prior_parser = 'query-parser-utterances-v1' if 'utterances' in transcript else 'query-parser-visual-v2'
+    if previous == digest([prior_parser, byte_digest]):
+        return checksum, None
+    return checksum, (index, transcript, sources)
 
 
 def replace_unit(db, scope, root, kind, data):
@@ -302,10 +320,28 @@ def replace_unit(db, scope, root, kind, data):
         c=entry['change'];fid=f'visual_change:{number}';clip=c['clip'];start,end,precision=interval(clip)
         db.execute('INSERT INTO findings VALUES (?,?,?,?,?,?,?)',[scope,fid,'visual_change',c['topic']+': '+c['claim_type'],c['description'],json_text(None),json_text(entry)])
         db.execute('INSERT INTO clips VALUES (?,?,?,?,?,?,?,?)',[scope,fid,0,clip['source_id'],start,end,precision,json_text(clip['evidence_ids'])])
-    for sid, result in transcript['sources'].items():
-        for number, segment in enumerate(result.get('segments', [])):
-            start,end,precision = interval(segment)
-            db.execute('INSERT INTO transcripts VALUES (?,?,?,?,?,?,?,?,?)', [scope,sid,number,start,end,precision,segment.get('text',''),json_text([segment['id']] if segment.get('id') else []),json_text(segment)])
+    transcripts = [
+        (scope, sid, number, *interval(segment), segment.get('text', ''),
+         json_text([segment['id']] if segment.get('id') else []), json_text(segment))
+        for sid, result in transcript['sources'].items()
+        for number, segment in enumerate(result.get('segments', []))
+    ]
+    if transcripts:
+        db.execute('''INSERT INTO transcripts SELECT unnest(?::VARCHAR[]),unnest(?::VARCHAR[]),
+            unnest(?::INTEGER[]),unnest(?::DOUBLE[]),unnest(?::DOUBLE[]),unnest(?::VARCHAR[]),
+            unnest(?::VARCHAR[]),unnest(?::VARCHAR[]),unnest(?::VARCHAR[])''',
+            [list(column) for column in zip(*transcripts)])
+    utterance_rows = [
+        (scope, sid, number, row['id'], row['parent_id'], row.get('parent_ids', [row['parent_id']]),
+         row['start'], row['end'], row['precision'], row['text'], json_text(row))
+        for sid, rows in transcript.get('utterances', {}).items()
+        for number, row in enumerate(rows)
+    ]
+    if utterance_rows:
+        db.execute('''INSERT INTO transcript_utterances SELECT unnest(?::VARCHAR[]),unnest(?::VARCHAR[]),
+            unnest(?::INTEGER[]),unnest(?::VARCHAR[]),unnest(?::VARCHAR[]),unnest(?::VARCHAR[][]),
+            unnest(?::DOUBLE[]),unnest(?::DOUBLE[]),unnest(?::VARCHAR[]),unnest(?::VARCHAR[]),unnest(?::VARCHAR[])''',
+            [list(column) for column in zip(*utterance_rows)])
 
 
 def refresh(db, config):
@@ -314,14 +350,18 @@ def refresh(db, config):
     for scope, root, kind, location in units:
         now = dt.datetime.now(dt.timezone.utc).isoformat()
         try:
+            old = db.execute('SELECT digest FROM snapshots WHERE scope=?', [scope]).fetchone()
+            previous = old[0] if old else None
             if kind=='discovery':
                 discovered = discover(root,location.relative_to(root).as_posix())
                 checksum,data = digest([str(p) for p in discovered]),None
+                changed = previous != checksum
+            elif kind=='publication':
+                checksum, data = publication_rows(root, location, previous)
+                changed = data is not None
             else:
-                checksum, data = dit_rows(root, location) if kind == 'dit' else publication_rows(root, location)
-            if kind=='publication':checksum=digest(['query-parser-visual-v2',checksum])
-            old = db.execute('SELECT digest FROM snapshots WHERE scope=?', [scope]).fetchone()
-            changed = not old or old[0] != checksum
+                checksum, data = dit_rows(root, location)
+                changed = previous != checksum
             db.execute('BEGIN TRANSACTION')
             try:
                 if changed and kind!='discovery': replace_unit(db, scope, root, kind, data)
@@ -350,35 +390,130 @@ def refresh(db, config):
     return results
 
 
+def _search_filters(keyword, library, path, status, date):
+    sql = ''
+    params = []
+    if keyword:
+        searchable = "coalesce(title,'')||' '||coalesce(text,'')||' '||coalesce(relative_path,'')||' '||coalesce(geography,'')||' '||coalesce(dit_status,'')||' '||coalesce(analysis_status,'')"
+        sql += f' AND contains(lower({searchable}),lower(?))'
+        params.append(keyword)
+    for column, value in (('library', library), ('archival_date', date)):
+        if value is not None:
+            sql += f' AND {column}=?'
+            params.append(value)
+    if path is not None:
+        sql += " AND contains(coalesce(relative_path,''),?)"
+        params.append(path)
+    if status is not None:
+        sql += ' AND (dit_status=? OR analysis_status=?)'
+        params += [status, status]
+    return sql, params
+
+
+def _has_utterances(db, keyword):
+    import duckdb
+    try:
+        if keyword:
+            return db.execute('''SELECT EXISTS (SELECT 1 FROM transcript_utterances
+                WHERE contains(lower(text),lower(?)))''', [keyword]).fetchone()[0]
+        return db.execute('SELECT EXISTS (SELECT 1 FROM transcript_utterances)').fetchone()[0]
+    except duckdb.CatalogException:
+        # An old cache stays usable read-only before the next refresh adds the table.
+        return False
+
+
 def search(db, keyword='', kind=None, library=None, path=None, status=None, date=None, limit=50):
-    sql = '''SELECT * FROM (
-        SELECT 'media' AS kind,source_id,coalesce(original_name,relative_path) AS title,notes AS text,
+    if not 1 <= limit <= 10000:
+        raise ValueError('limit must be 1..10000')
+    include_utterances = kind in (None, 'transcript', 'utterance') and _has_utterances(db, keyword)
+    if kind == 'utterance' and not include_utterances:
+        return []
+    share_media = include_utterances and kind is None
+    media_table = 'scoped_media' if share_media else 'media'
+    extra = ', NULL::VARCHAR AS utterance_data, NULL::INTEGER AS utterance_no' if include_utterances else ''
+    selections = []
+    if kind not in ('transcript', 'utterance'):
+        selections.append(f'''SELECT 'media' AS kind,source_id,coalesce(original_name,relative_path) AS title,notes AS text,
             library,relative_path,original_path,NULL::DOUBLE AS start_s,NULL::DOUBLE AS end_s,
             NULL::VARCHAR AS precision,NULL::VARCHAR AS evidence,NULL::VARCHAR AS geography,
             archival_date,dit_status,analysis_status,stale,run_id,revision,
             coalesce(dit_last_success,analysis_last_success) AS last_success,
-            publication,dit_index,analysis_last_success,dit_last_success FROM media
-        UNION ALL SELECT kind,source_id,title,reason,library,relative_path,original_path,start_s,end_s,precision,evidence,
-            geography,archival_date,dit_status,analysis_status,stale,run_id,revision,last_success,
-            publication,dit_index,analysis_last_success,dit_last_success FROM segments
-        UNION ALL SELECT 'transcript',source_id,text,text,library,relative_path,original_path,start_s,end_s,precision,evidence,
-            NULL,archival_date,dit_status,analysis_status,stale,run_id,revision,last_success,
-            publication,dit_index,analysis_last_success,dit_last_success FROM transcriptions
-        ) results WHERE TRUE'''
+            publication,dit_index,analysis_last_success,dit_last_success{extra} FROM {media_table}''')
+        if share_media:
+            selections.append(f'''SELECT f.kind,c.source_id,f.title,f.reason AS text,m.library,m.relative_path,m.original_path,
+                c.start_s,c.end_s,c.precision,c.evidence,f.geography,m.archival_date,m.dit_status,m.analysis_status,m.stale,
+                m.run_id,m.revision,m.analysis_last_success AS last_success,m.publication,m.dit_index,
+                m.analysis_last_success,m.dit_last_success{extra}
+                FROM clips c JOIN findings f USING(scope,finding_id)
+                JOIN scoped_media m ON m.analysis_scope=c.scope AND m.source_id=c.source_id''')
+        else:
+            selections.append('''SELECT kind,source_id,title,reason AS text,library,relative_path,original_path,start_s,end_s,precision,evidence,
+                geography,archival_date,dit_status,analysis_status,stale,run_id,revision,last_success,
+                publication,dit_index,analysis_last_success,dit_last_success FROM segments''')
+    if not include_utterances and kind in (None, 'transcript'):
+        selections.append('''SELECT 'transcript' AS kind,source_id,text AS title,text,library,relative_path,original_path,
+            start_s,end_s,precision,evidence,NULL AS geography,archival_date,dit_status,analysis_status,stale,run_id,revision,
+            last_success,publication,dit_index,analysis_last_success,dit_last_success FROM transcriptions''')
+    cte = ''
     params = []
-    if keyword:
-        sql += " AND contains(lower(coalesce(title,'')||' '||coalesce(text,'')||' '||coalesce(relative_path,'')||' '||coalesce(geography,'')||' '||coalesce(dit_status,'')||' '||coalesce(analysis_status,'')),lower(?))"; params.append(keyword)
-    for column, value in (('kind',kind),('library',library),('archival_date',date)):
-        if value is not None: sql += f' AND {column}=?'; params.append(value)
-    if path is not None: sql += " AND contains(coalesce(relative_path,''),?)"; params.append(path)
-    if status is not None: sql += ' AND (dit_status=? OR analysis_status=?)'; params += [status,status]
-    if not 1 <= limit <= 10000: raise ValueError('limit must be 1..10000')
-    result = db.execute(sql+' ORDER BY library,relative_path,kind,start_s LIMIT ?', params+[limit])
+    if include_utterances:
+        sentence_filters = 'WHERE contains(lower(text),lower(?))' if keyword else ''
+        scope_cte = ''
+        if share_media:
+            scope_filters, params = _search_filters('', library, path, status, date)
+            scope_cte = f'scoped_media AS MATERIALIZED (SELECT * FROM media WHERE TRUE{scope_filters}), '
+        if keyword:
+            params.append(keyword)
+        cte = f'WITH {scope_cte}matched_utterances AS (SELECT * FROM transcript_utterances {sentence_filters}) '
+        speech_rows = '''SELECT 'utterance' AS kind,scope,source_id,text,start_s,end_s,precision,
+            to_json(parent_ids)::VARCHAR AS evidence,data AS utterance_data,utterance_no FROM matched_utterances'''
+        if kind != 'utterance':
+            cte += ''' , covered_parents AS (SELECT scope,source_id,unnest(parent_ids) AS parent_id
+                FROM matched_utterances) '''
+            speech_rows += ''' UNION ALL SELECT 'transcript',t.scope,t.source_id,t.text,t.start_s,t.end_s,t.precision,
+                t.evidence,NULL::VARCHAR,NULL::INTEGER FROM transcripts t WHERE NOT EXISTS (
+                    SELECT 1 FROM covered_parents p WHERE p.scope=t.scope AND p.source_id=t.source_id
+                    AND p.parent_id=json_extract_string(t.evidence,'$[0]'))'''
+        selections.append(f'''SELECT a.kind,a.source_id,a.text AS title,a.text,m.library,m.relative_path,m.original_path,
+            a.start_s,a.end_s,a.precision,a.evidence,NULL AS geography,m.archival_date,m.dit_status,m.analysis_status,m.stale,
+            m.run_id,m.revision,m.analysis_last_success AS last_success,m.publication,m.dit_index,
+            m.analysis_last_success,m.dit_last_success,a.utterance_data,a.utterance_no
+            FROM ({speech_rows}) a JOIN {media_table} m ON m.analysis_scope=a.scope AND m.source_id=a.source_id''')
+    sql = cte + 'SELECT * FROM (' + ' UNION ALL '.join(selections) + ') results WHERE TRUE'
+    filters, filter_params = _search_filters(keyword, None, None, None, None) if share_media else (
+        _search_filters(keyword, library, path, status, date))
+    sql += filters
+    params += filter_params
+    if kind == 'transcript':
+        sql += " AND kind IN ('transcript', 'utterance')"
+    elif kind is not None:
+        sql += ' AND kind=?'
+        params.append(kind)
+    if include_utterances:
+        precision_first = "CASE WHEN kind='utterance' AND precision='service_segment' THEN 0 WHEN kind='utterance' THEN 1 ELSE 2 END"
+        if kind in ('transcript', 'utterance'):
+            sql += f' ORDER BY {precision_first},library,relative_path,start_s,utterance_no'
+        else:
+            sql += f''' ORDER BY library,relative_path,CASE WHEN kind='utterance' THEN 'transcript' ELSE kind END,
+                {precision_first},start_s,utterance_no'''
+    else:
+        sql += ' ORDER BY library,relative_path,kind,start_s'
+    result = db.execute(sql + ' LIMIT ?', params + [limit])
     columns = [c[0] for c in result.description]
     rows = [dict(zip(columns,row)) for row in result.fetchall()]
     for row in rows:
         for key in ('evidence','geography'):
             if row[key] is not None: row[key] = json.loads(row[key])
+        row.pop('utterance_no', None)
+        evidence = row.pop('utterance_data', None)
+        if evidence is not None:
+            utterance = json.loads(evidence)
+            row.update(utterance_id=utterance['id'], parent_id=utterance['parent_id'], parent_ids=row['evidence'],
+                       text_status=utterance.get('text_status', 'unverified'), review_reasons=utterance['review_reasons'],
+                       alternate_texts=utterance.get('alternate_texts', []),
+                       alternate_text_evidence=utterance.get('alternate_text_evidence', []))
+            if 'anchors' in utterance:
+                row['anchors'] = utterance['anchors']
     return rows
 
 
@@ -390,7 +525,7 @@ def main():
         if command == 'refresh': child.add_argument('--config', required=True, type=Path)
         if command == 'search':
             child.add_argument('keyword', nargs='?', default='')
-            child.add_argument('--kind', choices=('media','event','interest_point','visual_change','transcript'))
+            child.add_argument('--kind', choices=('media','event','interest_point','visual_change','transcript','utterance'))
             for name in ('library','path','status','date'): child.add_argument('--'+name)
             child.add_argument('--limit', type=int, default=50)
     args = parser.parse_args()

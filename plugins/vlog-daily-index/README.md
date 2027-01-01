@@ -4,7 +4,7 @@
 
 ## 安装
 
-此仓库沿用现有 marketplace 布局。技能源码位于 [`skills/vlog-daily-index/`](./skills/vlog-daily-index/)，版本为 `0.8.2`。两个宿主并列支持。
+此仓库沿用现有 marketplace 布局。技能源码位于 [`skills/vlog-daily-index/`](./skills/vlog-daily-index/)，版本为 `0.9.0`。两个宿主并列支持。
 
 Codex：
 
@@ -46,6 +46,10 @@ python scripts/vlog_daily_index.py --help
 ```
 
 测试使用合成数据和 mock。未配置 FFmpeg/ffprobe 时，真实合成媒体测试会明确跳过；测试成功不能替代新主机上的工具、ASR 协议与硬件小样验证。相关方法见[发布检验](./skills/vlog-daily-index/references/release-verification.md)。
+
+## 0.9.0 中文句级转写检索
+
+使用支持中文强制对齐的 ASR 服务时，新建有声日索引可在 `init` 加 `--align-asr`。转写成功后可复用上传 WAV 和原始转写取得句首尾，检索结果给出原片路径和源播放秒。遇到缺失或无法可靠映射的时码，返回原转写块的范围。文本异文保留供复听，句时码与文本准确性分别处理。历史索引可继续按原转写块检索，也可以小批定向补齐。见[句级对齐](./skills/vlog-daily-index/references/interfaces.md#中文句级对齐)和[查询说明](./skills/vlog-daily-index/references/query.md)。
 
 ## 0.6.0 旗舰复核与结构纠偏
 

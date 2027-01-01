@@ -2,6 +2,7 @@
 from __future__ import annotations
 import csv, datetime, hashlib, io, json, os, re, sqlite3, time
 from pathlib import Path
+from sys import float_info
 
 def local_nonsync(path):
     """Shared active-cache gate for init, standalone preparation and work ledgers."""
@@ -35,19 +36,22 @@ def file_hash(path):
 
 PUBLICATION_NAMES=('AI_音频转写.json','AI_事件与兴趣点.json','AI_每日索引.md')
 
-def publication_snapshot(directory):
-    """Read and validate one publication's bytes, with Markdown as commit marker.
-
-    No analysis dependencies or media reads. Consumers use these exact parsed bytes,
-    rather than validating a file and then reopening a possibly different revision.
-    """
+def publication_bytes(directory):
+    """Read one candidate snapshot and verify the commit marker stayed in place."""
     directory=Path(directory)
     marker=(directory/PUBLICATION_NAMES[2]).read_bytes()
     raw=[(directory/name).read_bytes() for name in PUBLICATION_NAMES[:2]]+[marker]
     if (directory/PUBLICATION_NAMES[2]).read_bytes()!=marker:
         raise ValueError('publication changed during read')
+    hashes = {name: hashlib.sha256(value).hexdigest() for name, value in zip(PUBLICATION_NAMES, raw)}
+    return raw, hashes, digest(hashes)
+
+
+def publication_snapshot(directory, *, candidate=None):
+    """Validate one publication without reopening any bytes already read by the caller."""
+    raw, hashes, checksum = publication_bytes(directory) if candidate is None else candidate
     transcript,index=[json.loads(value.decode('utf-8-sig')) for value in raw[:2]]
-    md=marker.decode('utf-8-sig'); hashes={name:hashlib.sha256(value).hexdigest() for name,value in zip(PUBLICATION_NAMES,raw)}
+    md=raw[2].decode('utf-8-sig')
     for value in (transcript,index):
         if not isinstance(value,dict) or value.get('generator')!='vlog-daily-index' or value.get('schema_version') not in ('1','2'):
             raise ValueError('unsupported publication generator/schema')
@@ -64,8 +68,146 @@ def publication_snapshot(directory):
     if index.get('transcript_sha256')!=hashes[PUBLICATION_NAMES[0]] or hashes[PUBLICATION_NAMES[1]] not in md:
         raise ValueError('publication dependency hashes mismatch')
     if index.get('schema_version')=='1' and (index.get('video_observations') or index.get('review_revision')): raise ValueError('Video facts require publication schema 2')
+    if 'utterances' in transcript:
+        validate_published_utterances(index, transcript)
     published_video_evidence(index,transcript)
-    return {'index':index,'transcript':transcript,'hashes':hashes,'digest':digest(hashes)}
+    return {'index':index,'transcript':transcript,'hashes':hashes,'digest':checksum}
+
+
+def _nonblank(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _utterance_items(value):
+    return isinstance(value, list) and all(_nonblank(item) for item in value)
+
+
+def _source_seconds(value):
+    return type(value) in (int, float) and 0 <= value <= float_info.max
+
+
+def validate_published_utterances(index, transcript):
+    """Check additive utterance rows against immutable source transcript evidence."""
+    utterances = transcript['utterances']
+    if not isinstance(utterances, dict):
+        raise ValueError('Published utterances must be keyed by source ID')
+    indexed_sources = index.get('sources')
+    parent_sources = transcript.get('sources')
+    if (not isinstance(indexed_sources, list) or not isinstance(parent_sources, dict)
+            or any(not isinstance(source, dict) or not _nonblank(source.get('id')) for source in indexed_sources)):
+        raise ValueError('Published utterances require valid source and transcript containers')
+    sources = {source['id']: source for source in indexed_sources}
+    parents_by_source = {}
+    parent_ids = set()
+    for source_id, result in parent_sources.items():
+        segments = result.get('segments', []) if isinstance(result, dict) else None
+        if (not isinstance(segments, list) or any(not isinstance(segment, dict)
+                or not _nonblank(segment.get('id')) for segment in segments)):
+            raise ValueError('Published utterances require valid parent transcript records')
+        parents = {segment['id']: segment for segment in segments}
+        if len(parents) != len(segments):
+            raise ValueError('Duplicate parent transcript ID in utterance source')
+        parents_by_source[source_id] = parents
+        parent_ids.update(parents)
+    seen = set()
+    for source_id, rows in utterances.items():
+        if source_id not in sources or source_id not in parents_by_source or not isinstance(rows, list):
+            raise ValueError('Invalid published utterance source or rows')
+        duration = sources[source_id].get('duration')
+        parents = parents_by_source[source_id]
+        for row in rows:
+            if not isinstance(row, dict) or row.get('source_id') != source_id:
+                raise ValueError('Published utterance has a mismatched source')
+            utterance_id = row.get('id')
+            if not _nonblank(utterance_id) or utterance_id in seen or utterance_id in parent_ids:
+                raise ValueError('Invalid or duplicate published utterance ID')
+            seen.add(utterance_id)
+            parent_id = row.get('parent_id')
+            references = row.get('parent_ids', [parent_id])
+            if (not _utterance_items(references) or len(references) != len(set(references))
+                    or parent_id not in references or any(ref not in parents for ref in references)):
+                raise ValueError('Published utterance requires same-source parent transcript evidence')
+            if any(parents[ref].get('source_id', source_id) != source_id for ref in references):
+                raise ValueError('Published utterance references a cross-source parent transcript')
+            parent = parents[parent_id]
+            text = row.get('text')
+            if not _nonblank(text) or not isinstance(parent.get('text'), str) or text not in parent['text']:
+                raise ValueError('Published utterance text must occur in its primary parent transcript')
+            start, end = row.get('start'), row.get('end')
+            parent_start, parent_end = parent.get('start'), parent.get('end')
+            if not all(_source_seconds(t) for t in (start, end, parent_start, parent_end)):
+                raise ValueError('Invalid published utterance/parent source seconds')
+            if not parent_start <= start < end <= parent_end or (duration is not None and (
+                    not _source_seconds(duration) or end > duration)):
+                raise ValueError('Published utterance exceeds its parent or source interval')
+            precision = row.get('precision')
+            if precision not in ('chunk', 'service_segment') or (
+                    precision == 'chunk' and (start, end) != (parent_start, parent_end)):
+                raise ValueError('Chunk utterances must preserve the full parent interval')
+            if precision == 'chunk' and references != [parent_id]:
+                raise ValueError('A chunk utterance has only its primary parent evidence')
+            if any(not _overlaps_utterance(parents[ref], start, end) for ref in references):
+                raise ValueError('Published utterance parent evidence does not overlap its interval')
+            for key, expected in (('parent_start', parent_start), ('parent_end', parent_end),
+                                  ('core_start', parent.get('core_start', parent_start)),
+                                  ('core_end', parent.get('core_end', parent_end))):
+                if key in row and (not _source_seconds(row[key]) or row[key] != expected):
+                    raise ValueError('Published utterance parent bounds disagree with its transcript evidence')
+            reasons = row.get('review_reasons')
+            if not _utterance_items(reasons) or (precision == 'chunk' and not reasons):
+                raise ValueError('Published utterance has missing or invalid review reasons')
+            if 'anchors' in row:
+                _validate_utterance_anchors(row)
+            _validate_alternate_utterance_text(row, parents, source_id)
+
+
+def _overlaps_utterance(parent, start, end):
+    lower, upper = parent.get('start'), parent.get('end')
+    return _source_seconds(lower) and _source_seconds(upper) and max(lower, start) < min(upper, end)
+
+
+def _validate_utterance_anchors(row):
+    anchors, text = row['anchors'], row['text']
+    if row['precision'] != 'chunk' or not isinstance(anchors, list) or not anchors:
+        raise ValueError('Partial listening anchors require a chunk utterance and a nonempty list')
+    previous_char_end, previous_end = 0, row['start']
+    covered_characters = 0
+    for anchor in anchors:
+        if not isinstance(anchor, dict):
+            raise ValueError('Invalid partial listening anchor')
+        first, last = anchor.get('char_start'), anchor.get('char_end')
+        start, end = anchor.get('start'), anchor.get('end')
+        if (type(first) is not int or type(last) is not int or not previous_char_end <= first < last <= len(text)
+                or not _nonblank(anchor.get('text')) or anchor['text'] != text[first:last]):
+            raise ValueError('Partial listening anchor disagrees with the utterance text slice')
+        if not _source_seconds(start) or not _source_seconds(end) or not previous_end <= start < end <= row['end']:
+            raise ValueError('Partial listening anchor lies outside the parent or overlaps a prior anchor')
+        previous_char_end, previous_end = last, end
+        covered_characters += last - first
+    if covered_characters == len(text):
+        raise ValueError('Partial listening anchors cannot stand for the complete utterance')
+
+
+def _validate_alternate_utterance_text(row, parents, source_id):
+    status = row.get('text_status', 'unverified')
+    alternatives = row.get('alternate_texts', [])
+    evidence = row.get('alternate_text_evidence', [])
+    if (status not in ('unverified', 'needs_review') or not _utterance_items(alternatives)
+            or not isinstance(evidence, list) or len(alternatives) != len(set(alternatives))
+            or row['text'] in alternatives or (alternatives and status != 'needs_review')):
+        raise ValueError('Invalid published utterance text status or alternatives')
+    supported = set()
+    for item in evidence:
+        if not isinstance(item, dict) or not _nonblank(item.get('parent_id')) or not _nonblank(item.get('text')):
+            raise ValueError('Invalid published alternate utterance evidence')
+        parent = parents.get(item['parent_id'])
+        if (parent is None or parent.get('source_id', source_id) != source_id
+                or not _overlaps_utterance(parent, row['start'], row['end'])
+                or not isinstance(parent.get('text'), str) or item['text'] not in parent['text']):
+            raise ValueError('Published alternate utterance text lacks same-source transcript evidence')
+        supported.add(item['text'])
+    if supported != set(alternatives):
+        raise ValueError('Published alternate utterance text and evidence disagree')
 
 
 def published_video_evidence(index,transcript=None):

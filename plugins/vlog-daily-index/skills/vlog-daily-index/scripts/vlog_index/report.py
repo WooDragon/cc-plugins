@@ -3,7 +3,7 @@ from __future__ import annotations
 import datetime as dt, json, os, re, shutil, copy
 from pathlib import Path
 from zoneinfo import ZoneInfo
-from .store import dump,read,file_hash,digest,publication_snapshot
+from .store import dump,read,file_hash,digest,publication_snapshot,validate_published_utterances
 from .media import unchanged
 from . import analysis
 
@@ -38,6 +38,9 @@ def render(manifest,results,output_dir,daily=None):
     else: status='partial'
     common={'generator':TOOL,'schema_version':'2' if manifest.get('video_observations') or manifest.get('review_revision') else '1','run_id':manifest['run_id'],'revision':manifest.get('revision',1),'status':status,'itinerary_sha256':manifest['itinerary']['sha256'],'geography_sha256':geography['sha256']}
     transcript={**common,'model':manifest['config']['asr_model'],'service_state':manifest.get('asr_service_state'),'sources':manifest.get('transcription',{})}
+    if 'utterances' in manifest:
+        transcript['utterances'] = manifest['utterances']
+        validate_published_utterances({'sources': manifest['sources']}, transcript)
     dump(output/NAMES[0],transcript)
     events=copy.deepcopy(daily['events']) if daily else [e for r in results for e in r['events']]
     poi=copy.deepcopy(daily['interest_points']) if daily else [p for r in results for p in r['interest_points']]
@@ -144,13 +147,16 @@ def render(manifest,results,output_dir,daily=None):
     validate_group(output)
     return {'status':status,'coverage':cov,'hashes':{n:file_hash(output/n) for n in NAMES}}
 
-def validate_group(directory):
-    return publication_snapshot(directory)['index']
+def validate_group(directory, manifest=None):
+    snapshot = publication_snapshot(directory)
+    if manifest is not None and snapshot['transcript'].get('utterances') != manifest.get('utterances'):
+        raise ValueError('Rendered utterances are stale')
+    return snapshot['index']
 
 def approve_final(manifest,output_dir,reviewer,reason,review_result=None):
     """Bind a human-authorized ROOT quality review to the exact three file hashes."""
     if reviewer!='ROOT' or not reason.strip(): raise ValueError('Final approval requires ROOT and a review reason')
-    index=validate_group(output_dir); cov=coverage(manifest)
+    index=validate_group(output_dir,manifest); cov=coverage(manifest)
     daily=index.get('analysis_daily') or {**{k:index[k] for k in ('summary_evidence_ids','events','interest_points')},'summary':index.get('analysis_summary',index['daily_summary'])}
     geography=analysis.require_geography(manifest,daily)
     if index.get('itinerary_sha256')!=manifest['itinerary']['sha256'] or index.get('geography_sha256')!=geography['sha256']: raise ValueError('Rendered context is stale')
@@ -170,7 +176,7 @@ def approve_final(manifest,output_dir,reviewer,reason,review_result=None):
 
 def publish(manifest,output_dir,target):
     manifest['published_verified']=False
-    output=Path(output_dir); target=Path(target); index=validate_group(output); cov=coverage(manifest)
+    output=Path(output_dir); target=Path(target); index=validate_group(output,manifest); cov=coverage(manifest)
     daily=index.get('analysis_daily') or {**{k:index[k] for k in ('summary_evidence_ids','events','interest_points')},'summary':index.get('analysis_summary',index['daily_summary'])}
     geography=analysis.require_geography(manifest,daily)
     if index.get('itinerary_sha256')!=manifest['itinerary']['sha256'] or index.get('geography_sha256')!=geography['sha256']: raise ValueError('Rendered context is stale')
