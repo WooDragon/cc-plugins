@@ -116,8 +116,8 @@ def _binary_identity(path):
     return {'path': path, 'version': version, 'sha256': file_hash(path)}
 
 
-def _version(command):
-    value = json.loads(media.command([*command, '--version'], 30).stdout)
+def _version(command, flag='--version'):
+    value = json.loads(media.command([*command, flag], 30).stdout)
     _require(isinstance(value, dict) and type(value.get('schema_version')) is int
              and value['schema_version'] == _SCHEMA
              and isinstance(value.get('measure_version'), str) and bool(value['measure_version'].strip()),
@@ -230,10 +230,16 @@ def _normalize(source, identity, record):
              'VP motion scan clock differs from the registered stream')
     duration = source['duration']
     _require(_finite(duration) and duration > 0, 'Source has no usable registered duration')
+    step = _count(record['sample_step'])
+    target = _count(identity['measurement'].get('target_sample_fps'))
+    _require(target > 0 and step == max(1, fps // target), 'Invalid VP motion scan sample step')
+    # Some VFR muxers round the declared duration down by a sample. Bound the
+    # discrepancy using the selected cadence and retain the actual PTS below.
+    pts_limit = duration + float((step + 2) / fps) + _CLOCK_EPSILON
 
     def seconds(ticks, reported=...):
         value = float((ticks - origin) * time_base)
-        _require(0 <= value <= duration + _CLOCK_EPSILON, 'Motion PTS lies outside the source duration')
+        _require(0 <= value <= pts_limit, 'Motion PTS lies outside the registered source and sampling tolerance')
         if reported is not ...:
             _require(_finite(reported) and abs(value - reported) <= _CLOCK_EPSILON,
                      'Motion seconds disagree with its original stream PTS')
@@ -258,8 +264,6 @@ def _normalize(source, identity, record):
     else:
         _require(record['observed_start'] is None and record['observed_end'] is None,
                  'No observed bounds without sampled frames')
-    step = _count(record['sample_step'])
-    _require(step > 0, 'Invalid VP motion scan sample step')
 
     coverage_rows = []
     intervals = []
@@ -300,6 +304,7 @@ def _normalize(source, identity, record):
     _require(status != 'measured' or bool(intervals), 'Measured motion record has no classified coverage')
     _require(status != 'measured' or not missing, 'Measured motion record contains explicit coverage gaps')
     unobserved = []
+    last_end = None
     if observed_start is not None and observed_start > _CLOCK_EPSILON:
         unobserved.append({'start': 0.0, 'end': observed_start, 'reason': 'before_first_sample'})
     if observed_end is None:
@@ -307,7 +312,8 @@ def _normalize(source, identity, record):
     else:
         last_end = seconds(timestamps[-1] + duration_ticks) if duration_ticks and total_pairs else None
         if last_end is None and observed_end < duration:
-            unobserved.append({'start': observed_end, 'end': duration, 'reason': 'unknown_terminal_presentation_end'})
+            unobserved.append({'start': observed_end, 'end': duration, 'start_inclusive': False,
+                               'reason': 'unknown_terminal_presentation_end'})
         elif last_end is not None and last_end < duration - _CLOCK_EPSILON:
             unobserved.append({'start': last_end, 'end': duration, 'reason': 'after_last_sample'})
     ffmpeg = identity['ffmpeg']
@@ -317,6 +323,8 @@ def _normalize(source, identity, record):
             'source_id': source['id'], 'status': status, 'reason': reason,
             'observed_start': observed_start, 'observed_end': observed_end,
             'requested_start': 0.0, 'requested_end': duration, 'time_base': str(time_base), 'stream_start_pts': str(origin),
+            'last_sample_presentation_end': last_end,
+            'observed_exceeds_registered_duration': (last_end or observed_end or 0) > duration + _CLOCK_EPSILON,
             'first_observed_pts': str(timestamps[0]) if timestamps else None,
             'last_observed_pts': str(timestamps[-1]) if timestamps else None,
             'src_fps': str(fps), 'sample_step': step, 'sampled_frames': frame_count,
@@ -378,6 +386,12 @@ def require_current(index, manifest):
     current = publication(manifest)
     if index.get('technical_intervals') != current.get('technical_intervals'):
         raise ValueError('Rendered motion intervals are stale; render again before final review')
+
+
+def _invalidate_approval(manifest):
+    for name in ('final', 'final_review_package', 'root_final_review'):
+        manifest.pop(name, None)
+    manifest['published_verified'] = False
 
 
 def measure(manifest, args, save):
@@ -476,9 +490,7 @@ def measure(manifest, args, save):
         prior = publication(manifest)
         manifest['motion'] = records
         if publication(manifest) != prior:
-            for name in ('final', 'final_review_package', 'root_final_review'):
-                manifest.pop(name, None)
-            manifest['published_verified'] = False
+            _invalidate_approval(manifest)
         save(manifest)
     return {'sources': [outcomes[source['id']] for source in sources],
             'cached': sum(entry['cached'] for entry in outcomes.values()),

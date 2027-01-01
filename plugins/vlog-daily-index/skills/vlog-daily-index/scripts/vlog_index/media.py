@@ -2,9 +2,12 @@
 from __future__ import annotations
 import ctypes, datetime as dt, json, math, os, re, subprocess, time, wave, xml.etree.ElementTree as ET
 from pathlib import Path
+from . import motion_media
 from .store import digest, file_hash, host_data_root
 
 class SamplingPlanError(RuntimeError): pass
+
+MOTION_SAMPLE_VERSION = motion_media.SAMPLE_VERSION
 
 def command(args, timeout=900):
     p=subprocess.run([str(a) for a in args],capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=timeout)
@@ -189,7 +192,23 @@ def _balanced_select_sum(expressions):
         terms=[f'({terms[i]}+{terms[i+1]})' if i+1<len(terms) else terms[i] for i in range(0,len(terms),2)]
     return terms[0]
 
-def extract_block(ffmpeg, source, block, output_dir, candidate, audio_output=None,preview=None,diagnostics=None,select_before_download=False,coalesce_requests=False,audio_clock=None):
+def extract_block(ffmpeg, source, block, output_dir, candidate, audio_output=None,preview=None,diagnostics=None,select_before_download=False,coalesce_requests=False,audio_clock=None,*,motion_output=None):
+    args = (ffmpeg, source, block, output_dir, candidate, audio_output, preview,
+            diagnostics, select_before_download, coalesce_requests, audio_clock)
+    if motion_output is not None:
+        motion_output = Path(motion_output)
+        motion_media.remove_artifacts(motion_output)
+        try:
+            motion_plan = motion_media.plan(source, block)
+            motion_output.parent.mkdir(parents=True, exist_ok=True)
+            return _extract_block(*args, motion_output, motion_plan)
+        except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
+            # Motion is optional. Recover the ordinary evidence if the combined graph fails.
+            motion_media.remove_artifacts(motion_output)
+    return _extract_block(*args)
+
+
+def _extract_block(ffmpeg, source, block, output_dir, candidate, audio_output,preview,diagnostics,select_before_download,coalesce_requests,audio_clock,motion_output=None,motion_plan=None):
     output_dir=Path(output_dir); output_dir.mkdir(parents=True,exist_ok=True)
     offset=source['start_pts']; points=block['samples']; args,download=hardware_args(candidate)
     # Planned decimal rounding must not move an exact final-frame threshold past EOF.
@@ -198,11 +217,29 @@ def extract_block(ffmpeg, source, block, output_dir, candidate, audio_output=Non
     transform=(preview['filter']+',' if preview and preview.get('applied') else '')
     selection="select='"+_balanced_select_sum(expressions)+"',"
     before="showinfo=checksum=0," if coalesce_requests else ''
-    vf=before+(selection+download if select_before_download else download+selection)+"showinfo,setpts=PTS-STARTPTS,"+transform+"scale=w='min(960,iw)':h='min(960,ih)':force_original_aspect_ratio=decrease"
-    cmd=[ffmpeg,'-hide_banner','-loglevel','verbose' if diagnostics else 'info',*args,'-ss',block['start'],'-t',block['end']-block['start'],'-copyts','-i',source['path'],'-map','0:v:0','-an','-vf',vf,'-fps_mode','vfr','-q:v','3','-y',output_dir/'%04d.jpg']
+    jpeg_transform=("showinfo,setpts=PTS-STARTPTS,"+transform
+                    +"scale=w='min(960,iw)':h='min(960,ih)':force_original_aspect_ratio=decrease")
+    vf=before+(selection+download if select_before_download else download+selection)+jpeg_transform
+    cmd=[ffmpeg,'-hide_banner','-loglevel','verbose' if diagnostics else 'info',*args,'-ss',block['start'],'-t',block['end']-block['start'],'-copyts','-i',source['path']]
+    if motion_plan is None:
+        cmd+=['-map','0:v:0','-an','-vf',vf]
+    else:
+        motion_select, motion_transform, *_ = motion_plan
+        shared_download = '' if select_before_download else download
+        branch_download = download if select_before_download else ''
+        tagged_before = 'showinfo@jpeg_decode=checksum=0,' if coalesce_requests else ''
+        jpeg_filter = tagged_before + selection + branch_download + jpeg_transform
+        graph = (f'[0:v:0]{shared_download}split=2[jpeg_in][motion_in];'
+                 f'[jpeg_in]{jpeg_filter}[jpeg];'
+                 f'[motion_in]{motion_select}{branch_download}{motion_transform}[motion]')
+        cmd+=['-filter_complex',graph,'-map','[jpeg]','-an']
+    cmd+=['-fps_mode','vfr','-q:v','3','-y',output_dir/'%04d.jpg']
     if audio_output:
         Path(audio_output).parent.mkdir(parents=True,exist_ok=True)
         cmd+=['-map','0:a:0','-vn','-af',AUDIO_CLOCK_FILTER if audio_clock is not None else 'asetpts=PTS-STARTPTS','-ac','1','-ar','16000','-c:a','pcm_s16le',audio_output]
+    if motion_plan is not None:
+        cmd+=['-map','[motion]','-an','-fps_mode','passthrough','-threads:v','1',
+              '-c:v','rawvideo','-pix_fmt','gray','-f','rawvideo',motion_output]
     if diagnostics: cmd.insert(1,'-benchmark')
     process_start=time.monotonic(); pid=None
     if diagnostics:
@@ -219,10 +256,15 @@ def extract_block(ffmpeg, source, block, output_dir, candidate, audio_output=Non
     if diagnostics: Path(diagnostics).write_text(result.stderr,encoding='utf-8')
     if audio_output and not valid_audio(audio_output,block['end']-block['start']): raise RuntimeError('Incomplete combined WAV output')
     if audio_output and audio_clock is not None:
+        audio_clock.clear()
         audio_clock.update(decoded_audio_clock(source,audio_output,result.stdout))
     logged=re.findall(r'Parsed_showinfo_(\d+)[^\n]*\bn:\s*\d+[^\n]*pts_time:([\d.eE+-]+)',result.stderr)
-    decoded=[float(t) for index,t in logged if index=='0'] if coalesce_requests else []
-    pts=[float(t) for index,t in logged if not coalesce_requests or index!='0']
+    if motion_plan is not None:
+        decoded=[float(t) for t in re.findall(r'showinfo@jpeg_decode[^\n]*\bn:\s*\d+[^\n]*pts_time:([\d.eE+-]+)',result.stderr)]
+        pts=[float(t) for _,t in logged]
+    else:
+        decoded=[float(t) for index,t in logged if index=='0'] if coalesce_requests else []
+        pts=[float(t) for index,t in logged if not coalesce_requests or index!='0']
     images=sorted(output_dir.glob('*.jpg'))
     if len(images)!=len(pts) or (len(pts)!=len(points) and not coalesce_requests): raise SamplingPlanError(f'Incomplete extraction: planned={len(points)}, images={len(images)}, pts={len(pts)}\n'+result.stderr[-5000:])
     matched=[[p] for p in points]
@@ -249,6 +291,11 @@ def extract_block(ffmpeg, source, block, output_dir, candidate, audio_output=Non
         if len(requests)>1:frames[-1]['planned_times']=requests
         if preview: frames[-1]['preview']=preview
         if select_before_download: frames[-1]['extraction_pipeline']='select_first_v3'
+    if motion_plan is not None:
+        try:
+            motion_media.write_inventory(motion_output, result.stderr, motion_plan)
+        except (ValueError, OSError):
+            motion_media.remove_artifacts(motion_output)
     if diagnostics:
         from .store import dump
         dump(str(diagnostics)+'.timing.json',{'pid':pid,'ffmpeg_seconds':process_end-process_start,'validation_seconds':time.monotonic()-process_end,'filter':vf,

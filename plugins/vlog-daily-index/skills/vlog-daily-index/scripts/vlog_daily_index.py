@@ -28,6 +28,13 @@ def init(args):
     if not 1<=args.vision_concurrency<=6: raise ValueError('vision_concurrency upper bound must be 1..6')
     no_asr=getattr(args,'no_asr',False)
     align_asr=getattr(args,'align_asr',False)
+    motion_tool=getattr(args,'motion_tool',None); motion_args=getattr(args,'motion_tool_arg',[])
+    if motion_args and not motion_tool: raise ValueError('--motion-tool-arg requires --motion-tool')
+    inline_motion=None
+    if motion_tool:
+        motion_args=[str(Path(value).resolve()) if not value.startswith('-') and Path(value).is_file() else value
+                     for value in motion_args]
+        inline_motion={'tool':motion._executable(motion_tool),'args':motion_args}
     if not no_asr and not args.service: raise ValueError('--service is required unless --no-asr is explicit')
     if no_asr and args.service: raise ValueError('--no-asr must not be combined with --service')
     if no_asr and align_asr: raise ValueError('--align-asr requires a run with ASR enabled')
@@ -45,6 +52,9 @@ def init(args):
     m={'run_id':run_id,'state_dir':str(state),'temp_dir':str(temp),'status':'running','temporary_artifacts':[],'frames':[],'packages':[],'transcription':{},'config':{'source_root':str(source),'date':args.date,'timezone':'Asia/Shanghai','ffmpeg':args.ffmpeg,'ffprobe':args.ffprobe,'asr_service':args.service,'asr_disabled':no_asr,'no_asr_probe_complete':False,'asr_model':asr.MODEL,'asr_concurrency':1,'vision_concurrency':args.vision_concurrency,'sample_interval':10,'schema_version':analysis.SCHEMA_VERSION,'prompt_version':analysis.PROMPT_VERSION},'sources':[],'versions':{'python':platform.python_version()}}
     host=getattr(args,'host','codex'); m['config']['host']=host; m['config']['model_roles']=dict(HOST_MODEL_ROLES[host])
     m['config'].update(supplement_mode='shot_v1',visual_package_mode='block_visual_v1',extraction_pipeline='select_first_v3',ready_package_limit=24,temp_limit_bytes=256*1024**3,min_free_bytes=5*1024**3)
+    if inline_motion:
+        m['config']['inline_motion']=inline_motion
+        m['motion']={}
     m['config']['asr_model']=getattr(args,'asr_model',asr.MODEL)
     if align_asr: m['config']['align_asr']=True
     if getattr(args,'preview_lut_map',None):
@@ -186,9 +196,13 @@ def vision_queue(args):
 
 def media_pressure(m):
     """Pause instead of deleting unpublished evidence or clipping coverage."""
-    import shutil
+    import shutil,stat
     pending=sum(p['status']!='success' for p in m['packages'])
-    total=sum(Path(p).stat().st_size for p in set(m.get('temporary_artifacts',[])) if Path(p).is_file())
+    total=0
+    for path in set(m.get('temporary_artifacts',[])):
+        try: info=Path(path).stat()
+        except FileNotFoundError: continue
+        if stat.S_ISREG(info.st_mode): total+=info.st_size
     free=shutil.disk_usage(m['temp_dir']).free
     reason='ready_package_limit' if pending>=m['config'].get('ready_package_limit',24) else 'temp_limit_bytes' if total>=m['config'].get('temp_limit_bytes',256*1024**3) else 'min_free_bytes' if free<m['config'].get('min_free_bytes',5*1024**3) else None
     return {'reason':reason,'pending_packages':pending,'registered_temp_bytes':total,'free_bytes':free}
@@ -455,6 +469,8 @@ def bind_asr_upload(manifest,segment,wav,result,clock=None):
 def _continue_day_parallel(args):
     """Bounded FFmpeg device slots, one ASR request, one manifest/SQLite writer."""
     from concurrent.futures import ThreadPoolExecutor,wait,FIRST_COMPLETED
+    from contextlib import nullcontext
+    from subprocess import TimeoutExpired
     from types import SimpleNamespace
     m=load(args); no_asr=no_asr_mode(m,args); protocol=run_protocol(m,args); analysis.validate_itinerary(m.get('itinerary',{}).get('data'))
     slots=m['config'].get('media_slots') or [m['hardware']['selected']]
@@ -467,7 +483,16 @@ def _continue_day_parallel(args):
     if gps_data: m['gps']={'path':args.gps,'quality':gps_data.get('quality'),'stops':gps_data.get('stops',[]),'gaps':gps_data.get('gaps',[]),'companion_confirmed':True}
     visual=m['config'].get('visual_package_mode')=='block_visual_v1'
     capture_clock=m['config'].get('align_asr',False)
-    contexts=[]; media_jobs=[]; audio_jobs=[]; active={}; stopped=False; last_import=0
+    contexts=[]; media_jobs=[]; audio_jobs=[]; motion_jobs=[]; active={}; stopped=False; last_import=0
+    inline=None
+    if m['config'].get('inline_motion'):
+        from vlog_index import motion_inline
+        try: inline=motion_inline.InlineMotion(m)
+        except (OSError,ValueError,RuntimeError,TimeoutExpired) as error:
+            for source in selected_sources(m,args):
+                existing=m.get('motion',{}).get(source['id'],{})
+                if existing.get('coverage',{}).get('status') in (None,'failed'):
+                    motion_inline.commit(m,source,motion._failed(source,str(error)[:1000]))
     analysed={fid for p in m['packages'] if p['status']=='success' for fid in p['core_frame_ids']}
     def ready_chunks(ctx):
         for job in list(ctx['waiting']):
@@ -482,9 +507,10 @@ def _continue_day_parallel(args):
         if primary['backend']=='qsv': candidates.append({'backend':'d3d11va','adapter':primary['adapter']})
         if primary['backend']!='cpu': candidates.append({'backend':'cpu','adapter':None})
         directory=Path(m['temp_dir'])/'frames'/source['id']/f'b{block["index"]:03}'
+        motion_options={'motion_output':job['motion_output']} if job.get('motion_output') else {}
         for candidate in candidates:
             if clock_args: job['audio_clock'].clear()
-            try: return media.extract_block(m['config']['ffmpeg'],source,block,directory,candidate,audio_output=job['audio_output'],preview=source.get('preview'),**clock_args,**extraction_options(m)),errors
+            try: return media.extract_block(m['config']['ffmpeg'],source,block,directory,candidate,audio_output=job['audio_output'],preview=source.get('preview'),**clock_args,**extraction_options(m),**motion_options),errors
             except media.SamplingPlanError: raise
             except Exception as error: errors.append({'source':source['id'],'block':block['index'],'hardware':candidate,'error':str(error)})
         raise RuntimeError(json.dumps(errors,ensure_ascii=False))
@@ -495,6 +521,8 @@ def _continue_day_parallel(args):
             blocks=m.setdefault('audio_blocks',{}).setdefault(source['id'],[])
             blocks[:]=[b for b in blocks if valid_audio_block(m,b)]
             ctx={'source':source,'plan':plan,'entry':entry,'audio_blocks':blocks,'waiting':[],'media_remaining':0,'finished':False,'chunk_keys':set()}; contexts.append(ctx)
+            motion_task=inline.prepare_source(source) if inline else None
+            if motion_task: ctx['motion_task']=motion_task
             if not plan['chunks']: entry.update(status=plan['status'],requests=0)
             for chunk in plan['chunks']:
                 key=asr.chunk_key(source['id'],chunk,m['config']['asr_model'],protocol); ctx['chunk_keys'].add(key)
@@ -510,6 +538,7 @@ def _continue_day_parallel(args):
             for block in source['blocks']:
                 key=media.extraction_key(source,block,source['preview'],m['config'].get('extraction_pipeline')); cache=state.get(key)
                 reusable=cache and cache['status']=='success' and (all(Path(f['path']).exists() for f in cache['payload']['frames']) or all(f['id'] in analysed for f in cache['payload']['frames']))
+                motion_output=inline.plan_block(motion_task,block,reusable) if motion_task else None
                 if reusable:
                     known={f['id'] for f in m['frames']}; m['frames'] += [f for f in cache['payload']['frames'] if f['id'] not in known]
                     if visual: stable_block_packages(m,source,block,gps_data)
@@ -526,11 +555,13 @@ def _continue_day_parallel(args):
                         audio_output=None
                 if not reusable or audio_output:
                     work_key=key if not reusable else digest({'audio_block':source['id'],'start':work['start'],'end':work['end'],'version':1})
-                    media_jobs.append({'ctx':ctx,'source':source,'block':work,'original_block':block,'key':work_key,'need_frames':not reusable,'audio_output':audio_output,'audio_clock':{}}); ctx['media_remaining']+=1
+                    media_jobs.append({'ctx':ctx,'source':source,'block':work,'original_block':block,'key':work_key,'need_frames':not reusable,'audio_output':audio_output,'audio_clock':{},'motion_output':motion_output}); ctx['media_remaining']+=1
             ready_chunks(ctx)
+            if motion_task and not motion_task.pending_blocks: motion_jobs.append(motion_task)
         m['status']='running'; m['queue_state']={'effective_media_slots':slots,'asr_concurrency':1}; save(m)
-        with ThreadPoolExecutor(max_workers=len(slots)) as media_pool,ThreadPoolExecutor(max_workers=1) as asr_pool:
-            while media_jobs or audio_jobs or any(c['waiting'] for c in contexts) or active:
+        with ThreadPoolExecutor(max_workers=len(slots)) as media_pool,ThreadPoolExecutor(max_workers=1) as asr_pool, \
+                (ThreadPoolExecutor(max_workers=1) if inline else nullcontext()) as motion_pool:
+            while media_jobs or audio_jobs or motion_jobs or any(c['waiting'] for c in contexts) or active:
                 if time.monotonic()-last_import>=2:
                     if any(p['status']=='waiting_ai' and Path(p['result_path']).exists() for p in m['packages']):
                         import_results(SimpleNamespace(state=args.state,source_id=None,refresh=False),manifest=m,auto=True)
@@ -544,16 +575,27 @@ def _continue_day_parallel(args):
                 audio_allowed=not stopped or m['status']=='paused_backpressure'
                 if audio_allowed and audio_jobs and not any(kind=='audio' for kind,_,_ in active.values()):
                     job=audio_jobs.pop(0); state.put(job['key'],'asr','running',job['chunk']); active[asr_pool.submit(client.transcribe,job['wav'],job['raw'],**transcribe_options(m,job['key']))]=('audio',job,None)
+                if audio_allowed and motion_jobs and not any(kind=='motion' for kind,_,_ in active.values()):
+                    task=motion_jobs.pop(0)
+                    active[motion_pool.submit(inline.scan,task)]=('motion',task,None)
                 busy={slot for kind,_,slot in active.values() if kind=='media'}
                 for slot in range(len(slots)):
-                    if not stopped and slot not in busy and media_jobs:
-                        job=media_jobs.pop(0); state.put(job['key'],'media','running',{'source_id':job['source']['id'],'block':job['block'],'slot':slot}); active[media_pool.submit(extract,job,slot)]=('media',job,slot)
+                    if not stopped and slot not in busy and media_jobs and len(motion_jobs)<len(slots):
+                        job=media_jobs.pop(0)
+                        if inline: inline.start_block(job['motion_output'])
+                        state.put(job['key'],'media','running',{'source_id':job['source']['id'],'block':job['block'],'slot':slot}); active[media_pool.submit(extract,job,slot)]=('media',job,slot)
                 if not active:
                     if any(c['waiting'] for c in contexts) and not stopped: raise RuntimeError('Local audio blocks do not cover remaining ASR chunks')
                     break
                 done,_=wait(active,timeout=1,return_when=FIRST_COMPLETED)
                 for future in done:
-                    kind,job,slot=active.pop(future); ctx=job['ctx']; source=ctx['source']
+                    kind,job,slot=active.pop(future)
+                    if kind=='motion':
+                        row,keep_inputs=future.result()
+                        motion_inline.commit(m,job.source,row)
+                        if not keep_inputs: inline.release(job)
+                        save(m); continue
+                    ctx=job['ctx']; source=ctx['source']
                     try: result=future.result()
                     except Exception as error:
                         state.put(job['key'],'asr' if kind=='audio' else 'media','unknown' if isinstance(error,asr.UnknownServerState) else 'failed',{'error':str(error)})
@@ -573,6 +615,9 @@ def _continue_day_parallel(args):
                             record=audio_block_record(m,job['audio_output'],job['block'],job['audio_clock'])
                             if record not in ctx['audio_blocks']: ctx['audio_blocks'].append(record)
                         state.put(job['key'],'media','success',{'frames':frames,'audio':str(job['audio_output']) if job['audio_output'] else None}); ctx['media_remaining']-=1
+                        if job['motion_output']:
+                            task=ctx['motion_task']; task.pending_blocks-=1
+                            if not task.pending_blocks: motion_jobs.append(task)
                         ready_chunks(ctx)
                         if visual and job['need_frames']:
                             created=stable_block_packages(m,source,job['original_block'],gps_data)
@@ -594,9 +639,13 @@ def _continue_day_parallel(args):
                 if not visual and not any(p.get('source_id')==ctx['source']['id'] for p in m['packages']):
                     packages(SimpleNamespace(state=args.state,source_id=[ctx['source']['id']],gps=args.gps,garmin_companion=getattr(args,'garmin_companion',None)),manifest=m)
         import_results(SimpleNamespace(state=args.state,source_id=None,refresh=False),manifest=m,auto=True)
-        m['queue_state'].update(media_pending=len(media_jobs),asr_local_pending=len(audio_jobs),waiting_audio_chunks=sum(len(c['waiting']) for c in contexts)); save(m)
+        m['queue_state'].update(media_pending=len(media_jobs),asr_local_pending=len(audio_jobs),waiting_audio_chunks=sum(len(c['waiting']) for c in contexts))
+        if inline: m['queue_state']['motion_pending_sources']=len(motion_jobs)
+        save(m)
         return {'status':m['status'],'queue_state':m['queue_state'],'coverage':report.coverage(m)}
-    finally: state.close()
+    finally:
+        if inline: inline.close()
+        state.close()
 
 def _continue_day_serial(args):
     """One coordinator commits state; local-WAV ASR overlaps one NAS media reader."""
@@ -1333,6 +1382,8 @@ def main():
     p=sub.add_parser('init'); p.add_argument('--source',required=True); p.add_argument('--state',required=True); p.add_argument('--temp',default=str(Path(os.environ.get('TEMP','/tmp'))/'vlog-index')); p.add_argument('--run-id'); p.add_argument('--date'); p.add_argument('--ffmpeg',required=True); p.add_argument('--ffprobe',required=True); p.add_argument('--service'); p.add_argument('--no-asr',action='store_true',help='Permit no ASR endpoint only when every selected source is ffprobe-confirmed without audio'); p.add_argument('--host',choices=tuple(HOST_MODEL_ROLES),default='codex',help='Host runtime that dispatches the Agents; selects model_roles'); p.add_argument('--vision-concurrency',type=int,default=6,help='Dynamic host vision upper bound; actual free host capacity still applies')
     p.add_argument('--asr-model',default=asr.MODEL,help='Exact service model id; also part of the ASR cache key'); p.add_argument('--preview-lut-map',help='JSON mapping device:Log-token to explicitly matched local .cube files')
     p.add_argument('--align-asr',action='store_true',help='Keep upload time evidence and batch forced alignment of Chinese ASR after transcription')
+    p.add_argument('--motion-tool',help='Enable motion in the regular new-run media decode using this VP or Node executable')
+    p.add_argument('--motion-tool-arg',action='append',default=[],help='Repeat for arguments before motion --scan (for Node, the VP CLI script)')
     funcs={'init':init,'hardware':hardware,'prepare':prepare,'packages':packages,'import-results':import_results,'continue-day':continue_day,'decide-supplement':decide_supplement,'supplement':supplement,'audio':audio,'daily-package':daily_package,'gps-review-package':gps_review_package,'attach-itinerary':attach_itinerary,'geography-package':geography_package,'import-geography':import_geography,'review-frames':review_frames,'render':render,'approve-final':approve_final,'publish':publish,'cleanup':cleanup,'status':lambda a:report.coverage(load(a))}
     funcs.update({'map-lookup':map_lookup,'subject-targets':subject_targets,'gps-build':gps_build,'configure-source':configure_source,'asr-json-sample':asr_json_sample,'adopt-json-sample':adopt_json_sample})
     funcs.update({'attach-review-context':attach_review_context,'final-review-package':final_review_package})

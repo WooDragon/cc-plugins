@@ -134,7 +134,7 @@ def render(manifest,results,output_dir,daily=None):
     lines+=[f'- 未完成图片包：{len(cov["pending_packages"])}；未完成音频来源：{len(cov["pending_audio_sources"])}；失败来源：{len(cov["failed_sources"])}。']
     if 'motion' in cov:
         motion_sources=cov['motion']['sources']
-        classified=sum(row['status'] in ('measured','partial') for row in motion_sources)
+        classified=sum(bool(row['windows']) for row in motion_sources)
         failed=sum(row['status']=='failed' for row in motion_sources)
         lines.append(f'- {classified}/{len(motion_sources)} 个来源有运动分类，测量失败 {failed} 个。有效窗口和缺测见事件 JSON。')
     for fail in cov['failed_sources']:
