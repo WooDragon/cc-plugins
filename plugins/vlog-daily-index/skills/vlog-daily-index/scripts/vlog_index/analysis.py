@@ -240,6 +240,9 @@ def final_review_bindings(manifest,daily):
     bindings = {**geography_bindings(manifest,daily),'gps_context_sha256':digest(manifest.get('gps',{})),'source_context_sha256':digest([{k:s.get(k) for k in ('id','status','role','metadata','size','mtime_ns','sidecars')} for s in manifest.get('sources',[])]),'geography_sha256':geography['sha256'],'transcription_sha256':digest(manifest.get('transcription',{})),'visual_records_sha256':digest(records),'subject_targets_sha256':digest(manifest.get('subject_review_targets',[])),'supplement_decisions_sha256':digest({'pending':manifest.get('supplemental_pending',[]),'decisions':manifest.get('supplemental_decisions',{}),'plans':manifest.get('supplemental_plans',{})}),'video_evidence_sha256':digest(manifest.get('video_observations',[])),'review_revision_sha256':digest(manifest.get('review_revision',{})),'review_context_sha256':digest(manifest.get('final_review_context',{})),'rendered_files_sha256':digest({p.name:file_hash(p) for p in final_dir.glob('AI_*') if p.is_file()})}
     if 'utterances' in manifest:
         bindings['utterance_sha256'] = digest(manifest['utterances'])
+    if 'motion' in manifest:
+        from .motion import publication
+        bindings['motion_sha256']=digest(publication(manifest))
     return bindings
 
 REVIEW_DIMENSIONS={'itinerary_vs_actual','gps_route_and_stops','time_place_consistency','visual_and_transcription','subject_landmarks','supplement_decisions'}

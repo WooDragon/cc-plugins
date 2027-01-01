@@ -15,8 +15,9 @@ import sys
 
 from vlog_index.store import NAMING_INDEX_COLUMNS, digest, publication_bytes, publication_snapshot, read, current_visual_changes
 
-TABLES = ('dit', 'sources', 'findings', 'clips', 'transcripts', 'transcript_utterances')
-PUBLICATION_PARSER = 'query-parser-utterances-v2'
+TABLES = ('dit', 'sources', 'findings', 'clips', 'transcripts', 'transcript_utterances',
+          'motion_interval_rows', 'motion_coverage_rows')
+PUBLICATION_PARSER = 'query-parser-selection-v1'
 
 
 def canonical_relative(value):
@@ -80,6 +81,10 @@ def connect(path, readonly=False):
         CREATE TABLE IF NOT EXISTS transcript_utterances(scope VARCHAR, source_id VARCHAR, utterance_no INTEGER,
             utterance_id VARCHAR, parent_id VARCHAR, parent_ids VARCHAR[], start_s DOUBLE, end_s DOUBLE,
             precision VARCHAR, text VARCHAR, data VARCHAR);
+        CREATE TABLE IF NOT EXISTS motion_interval_rows(scope VARCHAR, source_id VARCHAR, interval_id VARCHAR,
+            start_s DOUBLE, end_s DOUBLE, last_observed_s DOUBLE, kind VARCHAR, acceleration VARCHAR, data VARCHAR);
+        CREATE TABLE IF NOT EXISTS motion_coverage_rows(scope VARCHAR, source_id VARCHAR, status VARCHAR,
+            speech_status VARCHAR, data VARCHAR);
         CREATE OR REPLACE VIEW media AS SELECT
             s.scope AS analysis_scope, d.scope AS dit_scope, s.source_id,
             coalesce(s.library,d.library) AS library, coalesce(s.relative_path,d.relative_path) AS relative_path,
@@ -109,7 +114,13 @@ def connect(path, readonly=False):
             m.archival_date,m.run_id,m.revision,m.dit_status,m.analysis_status,m.stale,
             m.analysis_last_success AS last_success,
             m.publication,m.dit_index,m.analysis_last_success,m.dit_last_success
-        FROM transcript_utterances u JOIN media m ON m.analysis_scope=u.scope AND m.source_id=u.source_id;''')
+        FROM transcript_utterances u JOIN media m ON m.analysis_scope=u.scope AND m.source_id=u.source_id;
+        CREATE OR REPLACE VIEW technical_intervals AS SELECT t.*,m.library,m.relative_path,m.original_path,
+            m.archival_date,m.run_id,m.revision,m.stale,m.publication,m.analysis_last_success AS last_success
+        FROM motion_interval_rows t JOIN media m ON m.analysis_scope=t.scope AND m.source_id=t.source_id;
+        CREATE OR REPLACE VIEW motion_coverage AS SELECT c.*,m.library,m.relative_path,m.original_path,
+            m.archival_date,m.run_id,m.revision,m.stale,m.publication,m.analysis_last_success AS last_success
+        FROM motion_coverage_rows c JOIN media m ON m.analysis_scope=c.scope AND m.source_id=c.source_id;''')
     except Exception:
         db.close(); raise
     return db
@@ -216,7 +227,7 @@ def interval(value):
     return start, end, value['precision']
 
 
-def publication_rows(root, location, previous=None):
+def publication_rows(root, location, previous=None, *, include_selection=False):
     candidate = publication_bytes(location)
     byte_digest = candidate[2]
     checksum = digest([PUBLICATION_PARSER, byte_digest])
@@ -287,10 +298,19 @@ def publication_rows(root, location, previous=None):
     if not isinstance(geography,dict) or not isinstance(geography.get('associations',[]),list): raise ValueError('Invalid geography structure')
     for association in geography.get('associations',[]):
         if not isinstance(association,dict) or not isinstance(association.get('finding_key'),str): raise ValueError('Invalid geography association')
+    motion, coverage = [], {}
+    published_coverage = index.get('coverage')
+    if 'technical_intervals' in index or (isinstance(published_coverage, dict) and 'motion' in published_coverage):
+        from vlog_index.selection_query import motion_publication
+        motion, coverage = motion_publication(index, sources)
     prior_parser = 'query-parser-utterances-v1' if 'utterances' in transcript else 'query-parser-visual-v2'
-    if previous == digest([prior_parser, byte_digest]):
+    if 'technical_intervals' not in index and previous in (
+            digest([prior_parser, byte_digest]), digest(['query-parser-utterances-v2', byte_digest])):
         return checksum, None
-    return checksum, (index, transcript, sources)
+    rows = (index, transcript, sources)
+    if include_selection:
+        rows += (motion, coverage)
+    return checksum, rows
 
 
 def replace_unit(db, scope, root, kind, data):
@@ -302,7 +322,7 @@ def replace_unit(db, scope, root, kind, data):
             db.execute('INSERT INTO dit VALUES (?,?,?,?,?,?,?,?,?,?)', [scope,number,library,row['路径'],path_key(row['路径']),
                 row['原名'],row['状态'],row['备注'],row['SHA256'],json_text(row)])
         return
-    index, transcript, sources = data
+    index, transcript, sources, motion, coverage = data
     for sid, (source, relative) in sources.items():
         db.execute('INSERT INTO sources VALUES (?,?,?,?,?,?,?,?,?,?)', [scope,sid,library,relative,path_key(relative),
             source.get('status'),index.get('archival_date'),index['run_id'],index.get('revision',1),json_text(source)])
@@ -342,6 +362,18 @@ def replace_unit(db, scope, root, kind, data):
             unnest(?::INTEGER[]),unnest(?::VARCHAR[]),unnest(?::VARCHAR[]),unnest(?::VARCHAR[][]),
             unnest(?::DOUBLE[]),unnest(?::DOUBLE[]),unnest(?::VARCHAR[]),unnest(?::VARCHAR[]),unnest(?::VARCHAR[])''',
             [list(column) for column in zip(*utterance_rows)])
+    if motion:
+        intervals = [(scope, row['source_id'], row['id'], row['start'], row['end'], row['last_observed_time'],
+                      row['kind'], row['acceleration'], json_text(row)) for row in motion]
+        db.execute('''INSERT INTO motion_interval_rows SELECT unnest(?::VARCHAR[]),unnest(?::VARCHAR[]),
+            unnest(?::VARCHAR[]),unnest(?::DOUBLE[]),unnest(?::DOUBLE[]),unnest(?::DOUBLE[]),unnest(?::VARCHAR[]),
+            unnest(?::VARCHAR[]),unnest(?::VARCHAR[])''', [list(column) for column in zip(*intervals)])
+    if coverage:
+        coverage_rows = [(scope, sid, row['status'], transcript['sources'].get(sid, {}).get('status'), json_text(row))
+                         for sid, row in coverage.items()]
+        db.execute('''INSERT INTO motion_coverage_rows SELECT unnest(?::VARCHAR[]),unnest(?::VARCHAR[]),
+            unnest(?::VARCHAR[]),unnest(?::VARCHAR[]),unnest(?::VARCHAR[])''',
+            [list(column) for column in zip(*coverage_rows)])
 
 
 def refresh(db, config):
@@ -357,7 +389,7 @@ def refresh(db, config):
                 checksum,data = digest([str(p) for p in discovered]),None
                 changed = previous != checksum
             elif kind=='publication':
-                checksum, data = publication_rows(root, location, previous)
+                checksum, data = publication_rows(root, location, previous, include_selection=True)
                 changed = data is not None
             else:
                 checksum, data = dit_rows(root, location)
@@ -517,10 +549,121 @@ def search(db, keyword='', kind=None, library=None, path=None, status=None, date
     return rows
 
 
+def _selection_evidence(db, table, members, text=None, *, optional=True, speech_states=None):
+    from collections import defaultdict
+    import duckdb
+    scopes, sources = zip(*members)
+    state_column = ',e.speech_status' if speech_states is not None else ''
+    sql = f'''WITH selected AS (SELECT unnest(?::VARCHAR[]) AS scope,unnest(?::VARCHAR[]) AS source_id)
+        SELECT e.scope,e.source_id,e.data{state_column} FROM {table} e JOIN selected s USING(scope,source_id)'''
+    params = [list(scopes), list(sources)]
+    if text is not None:
+        sql += ' WHERE contains(lower(e.text),lower(?))'
+        params.append(text)
+    grouped = defaultdict(list)
+    try:
+        records = db.execute(sql, params).fetchall()
+    except duckdb.CatalogException:
+        if not optional:
+            raise
+        return grouped  # A pre-selection cache can still be opened read-only.
+    for scope, source_id, data, *state in records:
+        key = (scope, source_id)
+        grouped[key].append(json.loads(data))
+        if speech_states is not None:
+            speech_states[key] = state[0]
+    return grouped
+
+
+def _selection_speech(db, members, text):
+    if text is None:
+        return {}
+    sentences = _selection_evidence(db, 'transcript_utterances', members, text)
+    parents = _selection_evidence(db, 'transcripts', members, text, optional=False)
+    result = {}
+    for key in parents.keys() | sentences.keys():
+        children = sentences[key]
+        covered = {parent for row in children for parent in row.get('parent_ids', [row['parent_id']])}
+        combined = ([{**row, 'kind': 'utterance'} for row in children]
+                    + [{**row, 'kind': 'transcript'} for row in parents[key] if row.get('id') not in covered])
+        result[key] = sorted(combined, key=lambda row: (row['start'], row['end'], row.get('id', '')))
+    return result
+
+
+def _parse_selection_window(value, *, point=False):
+    expected = 1 if point else 2
+    numbers = value.split(':')
+    if len(numbers) != expected:
+        raise ValueError('Enter a selection point in seconds' if point else 'Enter a selection range as START:END')
+    values = [float(number) for number in numbers]
+    if not all(math.isfinite(number) and number >= 0 for number in values) or (
+            not point and values[1] <= values[0]):
+        raise ValueError('Selection start/end must be finite, nonnegative and ordered')
+    return {'start': values[0], 'end': None if point else values[1]}
+
+
+def select(db, *, motions=None, acceleration=None, min_seconds=0, time_window=None, text=None,
+           aspect=None, max_jitter=None, min_direction=None, min_fps=None, source_id=None,
+           library=None, path=None, status=None, date=None, limit=50):
+    from vlog_index.selection_query import ACCELERATIONS, ASPECTS, MOTION_KINDS, select_source
+    if not 1 <= limit <= 10000:
+        raise ValueError('limit must be 1..10000')
+    if motions is not None:
+        motions = set(motions.split(',') if isinstance(motions, str) else motions)
+        if not motions or not motions <= set(MOTION_KINDS):
+            raise ValueError('Unknown motion classification')
+    if (acceleration is not None and acceleration not in ACCELERATIONS) or (aspect is not None and aspect not in ASPECTS):
+        raise ValueError('Unknown acceleration or aspect filter')
+    if not all(value is None or (type(value) in (int, float) and math.isfinite(value) and value >= 0)
+               for value in (min_seconds, max_jitter, min_direction, min_fps)) or min_seconds is None or (
+            min_direction is not None and min_direction > 1):
+        raise ValueError('Invalid nonnegative selection metric or direction fraction')
+    if text is not None and not text.strip():
+        raise ValueError('Selection text cannot be blank')
+    if time_window is not None:
+        if not isinstance(time_window, dict) or set(time_window) != {'start', 'end'}:
+            raise ValueError('Selection window requires source start/end seconds')
+        start, end = time_window['start'], time_window['end']
+        if (type(start) not in (int, float) or not math.isfinite(start) or start < 0 or (end is not None and (
+                type(end) not in (int, float) or not math.isfinite(end) or end <= start))):
+            raise ValueError('Selection start/end must be finite, nonnegative and ordered')
+    filters, params = _search_filters('', library, path, status, date)
+    if source_id is not None:
+        filters += ' AND source_id=?'
+        params.append(source_id)
+    cursor = db.execute(f'''SELECT analysis_scope,source_id,library,relative_path,original_path,publication,
+        archival_date,run_id,revision,analysis_status,dit_status,stale,analysis_last_success,source_data
+        FROM media WHERE analysis_scope IS NOT NULL{filters} ORDER BY library,relative_path,publication''', params)
+    names = [field[0] for field in cursor.description]
+    sources = [dict(zip(names, row)) for row in cursor.fetchall()]
+    if not sources:
+        return []
+    members = [(source['analysis_scope'], source['source_id']) for source in sources]
+    intervals = _selection_evidence(db, 'motion_interval_rows', members)
+    speech_status = {}
+    coverage = _selection_evidence(db, 'motion_coverage_rows', members, speech_states=speech_status)
+    speech = _selection_speech(db, members, text)
+    selected = []
+    for source in sources:
+        key = (source.pop('analysis_scope'), source['source_id'])
+        original = json.loads(source.pop('source_data'))
+        source.update(duration=original.get('duration'), display=original.get('display'), speech_status=speech_status.get(key))
+        motion = sorted(intervals[key], key=lambda row: (row['start'], row['id']))
+        evidence = select_source(source, motion, next(iter(coverage[key]), None), speech.get(key, []),
+                                 window=time_window, motions=motions, acceleration=acceleration,
+                                 min_seconds=min_seconds, aspect=aspect, text=text, max_jitter=max_jitter,
+                                 min_direction=min_direction, min_fps=min_fps)
+        if evidence is not None and (evidence['matches'] or evidence['review'] or evidence['review_gaps']):
+            selected.append({**source, **evidence})
+            if len(selected) == limit:
+                break
+    return selected
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
-    for command in ('refresh','search','status'):
+    for command in ('refresh','search','select','status'):
         child = sub.add_parser(command); child.add_argument('--db', required=True, type=Path)
         if command == 'refresh': child.add_argument('--config', required=True, type=Path)
         if command == 'search':
@@ -528,12 +671,28 @@ def main():
             child.add_argument('--kind', choices=('media','event','interest_point','visual_change','transcript','utterance'))
             for name in ('library','path','status','date'): child.add_argument('--'+name)
             child.add_argument('--limit', type=int, default=50)
+        if command == 'select':
+            for name in ('motion','acceleration','aspect','text','library','path','status','date','source'):
+                child.add_argument('--'+name)
+            for name in ('min-seconds','min-fps','max-jitter','min-direction-consistency'):
+                child.add_argument('--'+name, type=float)
+            bounds = child.add_mutually_exclusive_group()
+            bounds.add_argument('--range', metavar='START:END')
+            bounds.add_argument('--at', metavar='SEC')
+            child.add_argument('--limit', type=int, default=50, help='Maximum number of source results')
     args = parser.parse_args()
     try:
         db = connect(args.db, readonly=args.command!='refresh')
         try:
             if args.command == 'refresh': result = refresh(db, read(args.config))
             elif args.command == 'search': result = search(db,args.keyword,args.kind,args.library,args.path,args.status,args.date,args.limit)
+            elif args.command == 'select':
+                window = _parse_selection_window(args.range) if args.range is not None else (
+                    _parse_selection_window(args.at, point=True) if args.at is not None else None)
+                result = select(db, motions=args.motion, acceleration=args.acceleration, min_seconds=args.min_seconds or 0,
+                                time_window=window, text=args.text, aspect=args.aspect, max_jitter=args.max_jitter,
+                                min_direction=args.min_direction_consistency, min_fps=args.min_fps, source_id=args.source,
+                                library=args.library, path=args.path, status=args.status, date=args.date, limit=args.limit)
             else:
                 cursor = db.execute('SELECT * FROM snapshots ORDER BY library,kind,location')
                 result = [dict(zip([c[0] for c in cursor.description],row)) for row in cursor.fetchall()]
