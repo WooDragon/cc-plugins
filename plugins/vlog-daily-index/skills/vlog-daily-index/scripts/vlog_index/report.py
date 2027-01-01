@@ -8,6 +8,11 @@ from .media import unchanged
 from . import analysis, motion
 
 TOOL='vlog-daily-index'; NAMES=['AI_音频转写.json','AI_事件与兴趣点.json','AI_每日索引.md']
+SCREENING_KINDS = {
+    'readable_text': '招牌或品牌字', 'foreground_person': '前景人物', 'edge_intrusion': '手或支架等入画',
+    'subject_detail': '主体清晰度', 'face_detail': '脸部清晰度',
+}
+SCREENING_STATES = {'unknown': '待复核', 'observed': '已见', 'issue': '观察到问题'}
 
 def coverage(manifest):
     sources=manifest['sources']; frames=manifest.get('frames',[])
@@ -31,6 +36,27 @@ def coverage(manifest):
     motion_coverage=motion.publication(manifest)
     return {'sources':len(sources),'readable_sources':readable,'planned_frames':planned,'extracted_frames':len(frames),'analysed_frames':len(analysed),'failed_sources':failures,'missing_extraction_intervals':missing,'pending_packages':pending,'pending_audio_sources':audio_pending,'pending_supplemental':unresolved,'analysis_ready':analysis_ready,'readable_complete':readable_complete,'complete':readable_complete and not failures,**({'motion':motion_coverage['coverage']} if motion_coverage else {})}
 
+
+def published_screening(results, frames):
+    """Project previously validated findings using the final frame registry."""
+    if not any('screening' in result for result in results):
+        return None
+    frame_by_id = {frame['id']: frame for frame in frames}
+    rows = []
+    for result in results:
+        findings = result.get('screening', [])
+        if not findings:
+            continue
+        observed = set(result['analysed_frame_ids'])
+        for finding in findings:
+            frame_id = finding['frame_id']
+            frame = frame_by_id.get(frame_id)
+            if frame_id not in observed or frame is None or frame['precision'] != 'decoded_frame_pts':
+                raise ValueError('Published screening must cite a registered, observed source frame')
+            rows.append({**finding, **{key: frame[key] for key in ('source_id', 'time', 'precision')}})
+    return rows
+
+
 def render(manifest,results,output_dir,daily=None):
     geography=analysis.require_geography(manifest,daily)
     output=Path(output_dir); output.mkdir(parents=True,exist_ok=True)
@@ -50,11 +76,18 @@ def render(manifest,results,output_dir,daily=None):
         item=items[correction['number']-1]
         if correction.get('reviewer')!='ROOT' or item['title']!=correction['expected_title']: raise ValueError('ROOT text correction no longer matches the finding')
         item['reason']=correction['reason']
-    index={**common,'archival_date':manifest['config'].get('date'),'timezone':manifest['config'].get('timezone','Asia/Shanghai'),'coverage':cov,'events':events,'interest_points':poi,'sources':manifest['sources'],'gps':manifest.get('gps'),'hardware':manifest.get('hardware'),'versions':manifest.get('versions',{}),'config':manifest['config'],'transcript_sha256':file_hash(output/NAMES[0]),'limitations':['10秒均匀粗扫不代表逐帧观看，可能漏掉采样间短暂事件。','未提供行程；不凭画面猜具体山名。','拍摄时间或播放速度未验证的素材只提供文件内定位；位置表示拍摄者而非远处景物。']}
+    published_sources = []
+    for source in manifest['sources']:
+        display = analysis.source_display(source)
+        published_sources.append({**source, 'display': display} if display is not None else source)
+    index={**common,'archival_date':manifest['config'].get('date'),'timezone':manifest['config'].get('timezone','Asia/Shanghai'),'coverage':cov,'events':events,'interest_points':poi,'sources':published_sources,'gps':manifest.get('gps'),'hardware':manifest.get('hardware'),'versions':manifest.get('versions',{}),'config':manifest['config'],'transcript_sha256':file_hash(output/NAMES[0]),'limitations':['10秒均匀粗扫不代表逐帧观看，可能漏掉采样间短暂事件。','未提供行程；不凭画面猜具体山名。','拍摄时间或播放速度未验证的素材只提供文件内定位；位置表示拍摄者而非远处景物。']}
     index['source_failures']=cov['failed_sources']; index['sampling_adjustments']=manifest.get('plan_adjustments',[])
     if 'motion' in cov:
         index['technical_intervals']=motion.publication(manifest)['technical_intervals']
     index['evidence_frames']=[{**{k:f.get(k) for k in ('id','source_id','planned_time','time','pts','precision')},**({'planned_times':f['planned_times']} if 'planned_times' in f else {})} for f in manifest.get('frames',[])+manifest.get('supplemental_frames',[])]
+    screening = published_screening(results, index['evidence_frames'])
+    if screening is not None:
+        index['screening'] = screening
     index['visual_changes']=(daily or {}).get('visual_changes') or []
     index['visual_change_dispositions']=(daily or {}).get('visual_change_dispositions') or []
     index['video_requests']=manifest.get('video_requests',[])
@@ -130,6 +163,24 @@ def render(manifest,results,output_dir,daily=None):
         label='可见变化' if change['claim_type']=='visible_change' else '相机运动推断（非确定事实）'
         lines.append(f'- [{label}] `{source["relative_path"]}` {timecode(clip["start"])}–{timecode(clip["end"])}：{change["description"]}；限制：'+ '；'.join(change['limits'])+'；采样画面，需播放原片确认，不是精确剪点。')
     if not analysis.active_visual_changes(index):lines.append('未收录动态变化；缺少复看记录的来源表示未评估，不代表无运动。')
+    if screening is not None:
+        lines += ['', '## 裁剪前画面筛查', '',
+                  '以下记录只对应原片的采样时点。无记录的项目未评估，剪辑判断按实际取景回看。']
+        paths = {source['id']: source['relative_path'] for source in index['sources']}
+        absent = 0
+        for row in screening:
+            if row['status'] == 'not_detected':
+                absent += 1
+                continue
+            label = SCREENING_STATES[row['status']]
+            kind = SCREENING_KINDS[row['kind']]
+            description = ' '.join(row['description'].split())
+            text = ' '.join(row.get('visible_text', '').split())
+            if text:
+                description += f'（可读文字：{text}）'
+            lines.append(f'- [{label}] `{paths[row["source_id"]]}` {timecode(row["time"])} {kind}：{description}')
+        if absent:
+            lines.append(f'- 已检查但未见的单帧记录共 {absent} 条，见事件 JSON。')
     lines+=['','## 缺失与限制']+[f'- {s}' for s in index['limitations']]
     lines+=[f'- 未完成图片包：{len(cov["pending_packages"])}；未完成音频来源：{len(cov["pending_audio_sources"])}；失败来源：{len(cov["failed_sources"])}。']
     if 'motion' in cov:

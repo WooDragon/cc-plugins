@@ -79,6 +79,10 @@ vlog_daily_index.py align-audio --state LOCAL_STATE --parent-id PARENT_ID --reac
 
 结果遵循包内 JSON Schema。顶层：`package_id, analysed_frame_ids, observations, events, interest_points, supplemental_requests, summary`。每个 observation 用合法来源/开始/结束/description/evidence_ids 覆盖全部核心帧；每个 finding 包含 title/type/reason/confidence/priority/needs_review/clips/location。clip含 source_id/start/end/precision/evidence_ids。事实引用必须可核验；priority与confidence分开；无明显事件可写明确观察并给空events/interest_points。
 
+含 `screening_contract=display_frame_v1` 的视觉包可附 `screening`。每条含 `frame_id`、`kind`、`status`、`description`，按需附 `roi` 或 `visible_text`。仅引用实际观察的核心帧。`kind` 支持 `readable_text`（招牌或品牌字）、`foreground_person`（前景人物）、`edge_intrusion`（手、支架等入画）、`subject_detail`（主体清晰度）和 `face_detail`（脸部清晰度）。`status` 为 `not_detected`（该帧该项已查未见）、`unknown`（可疑目标无法辨清）、`observed`（已看清对象或所查细节清楚）、`issue`（观察到具体遮挡或清晰度问题）。文字可读时逐字填写 `visible_text`，部分可读时只保留可见字符并标为未知。缺条目表示未评估。同帧可有不同对象的同类观察，已查未见与同帧同类的其他状态互斥。
+
+`roi` 是所看预览左上原点、显示方向的归一化 `[x,y,w,h]`。事件 JSON 的可选 `screening` 由已校验结果投影，追加从原帧派生的 `source_id`、`time`（实际源播放秒）和 `precision`。一条记录对应一个采样时点。来源的可选 `display` 由已有 ffprobe 视频流生成，`width`、`height` 是正交旋转后的栅格像素尺寸，`rotation` 保留探测角度，`playback_fps` 和 `playback_fps_basis` 依探测结果提供。帧率用于展示和筛选，源时码仍用实际帧证据。筛查沿用现有读图和审批流程，最终选片按实际窗口、取景及原片回看。
+
 补抽候选`{source_id,start,end,reason}`。`supplement --list-requests`给出`request_id`（原请求字典稳定摘要）；ROOT用`decide-supplement --decision accept|reject --reviewer ROOT --reason ...`逐项记录。拒绝仅移除该pending并保留审计，采纳仍保留pending直至对应包全部验证；未决定不执行。首轮开始后不能采纳新的第二轮区间；首轮包仍可指出不确定性，保留复核说明而不递归自动补抽。reviewer字段是宿主侧约定和审计，不是身份认证系统。
 
 旗舰的最小补证、可选视频证据和绑定基线的一次结构修订见[旗舰复核](flagship-review.md)。`attach-review-context`保存正式证据与修订，`daily-package`导出回流材料；纯`finding_text_corrections`只改reason，不能表达拆并、时间或证据修正。

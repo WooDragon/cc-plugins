@@ -6,11 +6,23 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .store import digest, dump, read, file_hash
 
-SCHEMA_VERSION='1'; PROMPT_VERSION='6'
+SCHEMA_VERSION='1'; PROMPT_VERSION='8'
+SCREENING_CONTRACT = 'display_frame_v1'
 VISION_INSTRUCTIONS=('实际打开并查看frames中的全部图片（包括边界上下文），analysed_frame_ids逐一完整对账。每个核心帧必须有可见内容观察和对应evidence_ids，无明显事件也记录；无法读取不得伪称已看完，应报告阻塞。'
     'observations只写可见事实；events/interest_points是候选。模糊细节降低置信，区分观察与推测，不凭文件名、行程或相似画面臆造动作、身份或地点。'
     '严格引用本包source_id、文件内时间和证据ID；GPS仅逐字引用提供的完整记录，拍摄位置不等于远景主体位置。若有转写，仅保留原文及原精度，chunk不是词时码，不做音频事件检测。'
     '仅当已有同source帧显示人物/构图/明暗/遮挡变化且具体变化过程尚不明时，提出purpose=dynamic的supplemental_requests，附question、reason、2+本包帧evidence_ids及完整源秒区间。无人机/有人/有云、普通持续水纹或常规运动本身不触发；仅选有帧证据的关键变化与客观问题，不推荐剪辑区间、剪点、转场或可用性；不要求此处完成动态分析。地理/遮挡等原补采候选仍可提出。补采只提候选区间及证据理由，不自行执行。按result_schema将完整JSON写入本包result_path，不能省略帧或伪造证据；不递归委派、不调用ASR、不操作状态库、不发布或删除文件。')
+SCREENING_INSTRUCTIONS = (
+    'screening仅记录核心帧的选片筛查点，frame_id取所看的原图，时间不另填。'
+    'readable_text记招牌或品牌上实际读到的字，逐字填visible_text，部分可读用unknown且只写可见字；'
+    'foreground_person记近景人物的占幅或遮挡，不猜身份或物理距离；edge_intrusion记手、支架等入画物及遮挡；'
+    'subject_detail与face_detail分别指明主体或脸部细节清楚、发软或无法辨别，不猜模糊成因。'
+    'observed表示看清该对象或所查细节清楚；issue需要明确遮挡或清晰度问题；'
+    'unknown用于具体目标但图像、预览或视角不足；not_detected只用于已查该帧该类未见，不等于整段无问题。'
+    '简短写可见依据；优先记有检索价值的命中、问题和具体未知，按需记明确未见，无需填满五项。'
+    '可选roi按所看图的显示方向，填写以左上为原点的归一化[x,y,w,h]。'
+    '筛查只指单个采样时点，不判剪辑可用性，不据此自行补图或新增分析请求。'
+)
 
 def invalidate_downstream(manifest,reason):
     manifest['published_verified']=False
@@ -279,12 +291,46 @@ class Observation(BaseModel):
     model_config=ConfigDict(extra='forbid')
     source_id:str; start:float; end:float; description:str; evidence_ids:list[str]=Field(min_length=1)
 
+
+class Screening(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    frame_id: str
+    kind: Literal['readable_text', 'foreground_person', 'edge_intrusion', 'subject_detail', 'face_detail']
+    status: Literal['not_detected', 'unknown', 'observed', 'issue']
+    description: str
+    roi: list[float] | None = Field(default=None, min_length=4, max_length=4)
+    visible_text: str | None = None
+
+    @model_validator(mode='after')
+    def check_details(self):
+        if not self.description.strip():
+            raise ValueError('Screening needs a nonblank description')
+        if self.roi is not None:
+            x, y, width, height = self.roi
+            if not all(math.isfinite(value) for value in self.roi) or not (
+                0 <= x < 1 and 0 <= y < 1 and 0 < width <= 1 and 0 < height <= 1
+                and x + width <= 1 and y + height <= 1
+            ):
+                raise ValueError('Screening ROI must be a finite normalized rectangle inside the display frame')
+        if self.status == 'not_detected' and (self.roi is not None or self.visible_text is not None):
+            raise ValueError('An inspected absence cannot cite an object ROI or visible text')
+        if self.visible_text is not None and (self.kind != 'readable_text' or not self.visible_text.strip()):
+            raise ValueError('Screening visible text must be nonblank and belong to a text observation')
+        if self.kind == 'readable_text':
+            if self.status == 'observed' and self.visible_text is None:
+                raise ValueError('Readable text needs the observed characters')
+            if self.status == 'issue':
+                raise ValueError('Visible text uses observed, unknown or not_detected')
+        return self
+
+
 class Result(BaseModel):
     model_config=ConfigDict(extra='forbid')
     package_id:str; analysed_frame_ids:list[str]; observations:list[Observation]=Field(min_length=1)
     events:list[Finding]; interest_points:list[Finding]
     supplemental_requests:list[dict]=[]
     summary:str
+    screening: list[Screening] = Field(default_factory=list)
 
 def initial_result_schema():
     # Describe the initial package contract without narrowing the shared daily model.
@@ -373,8 +419,51 @@ def validate_daily(value,manifest,validated_results):
     validate_change_dispositions(parsed,manifest,evidence)
     return parsed
 
+def source_display(source):
+    """Use the probed video stream already selected by the media pipeline."""
+    from .media import parse_rate
+
+    probe = source.get('probe')
+    streams = probe.get('streams') if isinstance(probe, dict) else None
+    if not isinstance(streams, list):
+        return None
+    video = next((s for s in streams if isinstance(s, dict) and s.get('codec_type') == 'video'), None)
+    if video is None:
+        return None
+    width, height = video.get('width'), video.get('height')
+    if any(type(value) is not int or value <= 0 for value in (width, height)):
+        return None
+
+    side_data = video.get('side_data_list')
+    matrix = next((row for row in side_data if isinstance(row, dict) and (
+        row.get('side_data_type') == 'Display Matrix' or 'rotation' in row
+    )), None) if isinstance(side_data, list) else None
+    tags = video.get('tags')
+    raw_rotation = tags.get('rotate', 0) if isinstance(tags, dict) else 0
+    if matrix is not None:
+        raw_rotation = matrix.get('rotation')
+    try:
+        angle = float(raw_rotation) if type(raw_rotation) in (str, int, float) else math.nan
+    except (ValueError, OverflowError):
+        return None
+    if not math.isfinite(angle) or angle % 90 != 0:
+        return None
+    rotation = int(angle)
+    if rotation % 180:
+        width, height = height, width
+    display = {'width': width, 'height': height, 'rotation': rotation}
+    for basis in ('avg_frame_rate', 'r_frame_rate'):
+        fps = parse_rate(video.get(basis))
+        if math.isfinite(fps) and fps > 0:
+            display.update(playback_fps=fps, playback_fps_basis=basis)
+            break
+    return display
+
+
 def make_packages(source,frames,transcripts,output_dir,gps=None,size=10,visual_mode=None,review_request=None):
     output_dir=Path(output_dir); packages=[]
+    display = source_display(source)
+    result_schema = initial_result_schema() if frames else None
     for start in range(0,len(frames),size):
         core=frames[start:start+size]
         context=frames[max(0,start-max(1,8-len(core))):start]
@@ -384,8 +473,12 @@ def make_packages(source,frames,transcripts,output_dir,gps=None,size=10,visual_m
         source_context['metadata']={k:v for k,v in source['metadata'].items() if k!='location_points'}
         frame_ids={f['id'] for f in context+core}
         locations=[p for p in (gps or []) if p.get('frame_id') in frame_ids]
-        payload={'schema_version':SCHEMA_VERSION,'prompt_version':PROMPT_VERSION,'instructions':VISION_INSTRUCTIONS,'source':source_context,'core_frame_ids':[f['id'] for f in core],'frames':context+core,'transcripts':tr,'gps':locations,'interval':{'start':begin,'end':end},'image_warning':'技术预览以各帧preview记录为准；缺少已验证变换时不推断画面质量。','result_schema':initial_result_schema()}
+        payload={'schema_version':SCHEMA_VERSION,'prompt_version':PROMPT_VERSION,'instructions':VISION_INSTRUCTIONS,'source':source_context,'core_frame_ids':[f['id'] for f in core],'frames':context+core,'transcripts':tr,'gps':locations,'interval':{'start':begin,'end':end},'image_warning':'技术预览以各帧preview记录为准；缺少已验证变换时不推断画面质量。','result_schema':result_schema}
         payload['dynamic_request_policy']='bounded_sampling_v1'
+        payload['screening_contract'] = SCREENING_CONTRACT
+        payload['instructions'] += ' ' + SCREENING_INSTRUCTIONS
+        if display is not None:
+            source_context['display'] = display
         if 'fps' in source:source_context['fps']=source['fps']
         if visual_mode:
             payload['visual_package_mode']=visual_mode
@@ -437,7 +530,7 @@ def validate_dynamic_request(package,request,source=None,strict=True):
     return request
 
 def validate_result(package,result):
-    parsed=Result.model_validate(result); data=parsed.model_dump()
+    parsed=Result.model_validate(result); data=parsed.model_dump(exclude={'screening'})
     if any(c['precision']=='video_interval' for item in data['events']+data['interest_points'] for c in item['clips']): raise ValueError('Initial frame packages cannot supply video precision')
     if data['package_id']!=package['package_id']: raise ValueError('package id mismatch')
     all_frames={f['id']:f for f in package['frames']}; tr={t['id']:t for t in package['transcripts']}; allowed={**all_frames,**tr}
@@ -461,6 +554,8 @@ def validate_result(package,result):
     for o in data['observations']:
         check(o); observed.update(e for e in o['evidence_ids'] if e in all_frames)
     if not set(package['core_frame_ids'])<=observed: raise ValueError('observations must account for all core frames, even no event')
+    if 'screening' in result:
+        data['screening'] = validate_screening(package, parsed.screening, all_frames)
     for finding in data['events']+data['interest_points']:
         for clip in finding['clips']: check(clip)
         if finding['location']:
@@ -470,6 +565,29 @@ def validate_result(package,result):
         if req.get('purpose')=='dynamic':validate_dynamic_request(package,req,strict=package.get('dynamic_request_policy')=='bounded_sampling_v1')
         elif req.get('source_id')!=sid or not 0<=req.get('start',-1)<=req.get('end',-1)<=duration or not req.get('reason'):raise ValueError('invalid supplemental interval')
     return data
+
+
+def validate_screening(package, rows, all_frames):
+    """Accept only single-frame findings under the package's frozen contract."""
+    if package.get('screening_contract') != SCREENING_CONTRACT:
+        raise ValueError('This visual package has no matching screening contract')
+    core = set(package['core_frame_ids'])
+    source = package['source']
+    states = {}
+    accepted = []
+    for row in rows:
+        frame = all_frames.get(row.frame_id, {})
+        time = frame.get('time')
+        if (row.frame_id not in core or frame.get('source_id') != source['id']
+            or frame.get('precision') != 'decoded_frame_pts' or type(time) not in (int, float)
+            or not math.isfinite(time) or not 0 <= time <= source['duration']):
+            raise ValueError('Screening must cite an observed core frame with valid source PTS')
+        state = states.setdefault((row.frame_id, row.kind), set())
+        state.add(row.status)
+        if 'not_detected' in state and len(state) > 1:
+            raise ValueError('The same frame and screening kind cannot be both absent and detected')
+        accepted.append(row.model_dump(exclude_none=True))
+    return accepted
 
 def merge_intervals(requests,duration,before=15,after=30):
     intervals=sorted((max(0,r['start']-before),min(duration,r['end']+after)) for r in requests)

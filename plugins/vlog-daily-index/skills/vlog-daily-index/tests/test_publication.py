@@ -19,6 +19,42 @@ cli = importlib.util.module_from_spec(spec); spec.loader.exec_module(cli)
 
 
 class PublicationRegressions(unittest.TestCase):
+    def test_prompt_upgrade_only_packages_new_frames_in_an_in_progress_legacy_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state, temporary = root / 'state', root / 'temp'
+            source = {'id': 'camera', 'status': 'ready', 'path': str(root / 'synthetic.mp4'),
+                      'relative_path': 'synthetic.mp4', 'role': 'camera', 'duration': 40, 'metadata': {}}
+            frames = [{'id': f'frame-{n}', 'source_id': 'camera', 'time': 10 * n,
+                       'path': str(temporary / f'synthetic-{n}.jpg')} for n in range(3)]
+            old_packages = []
+            for frame, status in zip(frames, ('success', 'waiting_ai')):
+                package_id = 'legacy-' + frame['id']
+                path = state / (package_id + '.package.json')
+                task = {'package_id': package_id, 'prompt_version': '6',
+                        'frames': [frame], 'core_frame_ids': [frame['id']]}
+                dump(path, task)
+                old_packages.append({'id': package_id, 'path': str(path), 'source_id': 'camera',
+                                     'status': status, 'core_frame_ids': [frame['id']],
+                                     'result_path': str(state / (package_id + '.result.json'))})
+            old_bytes = [Path(p['path']).read_bytes() for p in old_packages]
+            manifest = {'run_id': 'synthetic-in-progress-legacy', 'state_dir': str(state),
+                        'temp_dir': str(temporary), 'sources': [source], 'frames': frames,
+                        'packages': old_packages, 'transcription': {}, 'temporary_artifacts': [],
+                        'config': {'prompt_version': '6'}}
+            dump(state / 'manifest.json', manifest)
+
+            created = invoke('packages', '--state', state)
+            self.assertEqual(len(created), 1)
+            self.assertEqual(created[0]['core_frame_ids'], [frames[-1]['id']])
+            new_task = read(created[0]['path'])
+            self.assertEqual(new_task['frames'], frames[-1:])
+            self.assertEqual(new_task['prompt_version'], analysis.PROMPT_VERSION)
+            self.assertEqual(read(state / 'manifest.json')['packages'], old_packages + created)
+            self.assertEqual([Path(p['path']).read_bytes() for p in old_packages], old_bytes)
+            self.assertEqual(invoke('packages', '--state', state), [])
+            self.assertEqual(read(state / 'ready-packages.json'), old_packages[1:] + created)
+
     def test_prompt_upgrade_preserves_legacy_cache_until_explicit_refresh(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td); state = root / 'state'; temporary = root / 'temp'; temporary.mkdir()
