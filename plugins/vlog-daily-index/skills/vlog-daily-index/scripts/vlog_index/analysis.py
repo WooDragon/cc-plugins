@@ -335,6 +335,12 @@ class Result(BaseModel):
 def initial_result_schema():
     # Describe the initial package contract without narrowing the shared daily model.
     schema=Result.model_json_schema()
+    # Pydantic titles and defaults are annotations; the package needs only constraints.
+    for model_schema in (schema, *schema['$defs'].values()):
+        model_schema.pop('title', None)
+        for field_schema in model_schema.get('properties', {}).values():
+            field_schema.pop('title', None)
+            field_schema.pop('default', None)
     schema['$defs']['Evidence']['properties']['precision']['enum'].remove('video_interval')
     schema['properties']['supplemental_requests']['items']={
         'type':'object',
@@ -567,6 +573,15 @@ def validate_result(package,result):
     return data
 
 
+def screening_frame_matches_source(frame, source):
+    time, pts, duration = frame.get('time'), frame.get('pts'), source.get('duration')
+    return (
+        frame.get('source_id') == source['id'] and frame.get('precision') == 'decoded_frame_pts'
+        and all(type(value) in (int, float) and math.isfinite(value) for value in (time, pts, duration))
+        and 0 <= time < duration
+    )
+
+
 def validate_screening(package, rows, all_frames):
     """Accept only single-frame findings under the package's frozen contract."""
     if package.get('screening_contract') != SCREENING_CONTRACT:
@@ -574,19 +589,21 @@ def validate_screening(package, rows, all_frames):
     core = set(package['core_frame_ids'])
     source = package['source']
     states = {}
+    seen = set()
     accepted = []
     for row in rows:
         frame = all_frames.get(row.frame_id, {})
-        time = frame.get('time')
-        if (row.frame_id not in core or frame.get('source_id') != source['id']
-            or frame.get('precision') != 'decoded_frame_pts' or type(time) not in (int, float)
-            or not math.isfinite(time) or not 0 <= time <= source['duration']):
+        if row.frame_id not in core or not screening_frame_matches_source(frame, source):
             raise ValueError('Screening must cite an observed core frame with valid source PTS')
         state = states.setdefault((row.frame_id, row.kind), set())
         state.add(row.status)
         if 'not_detected' in state and len(state) > 1:
             raise ValueError('The same frame and screening kind cannot be both absent and detected')
-        accepted.append(row.model_dump(exclude_none=True))
+        canonical = row.model_dump(exclude_none=True)
+        key = digest(canonical)
+        if key not in seen:
+            accepted.append(canonical)
+            seen.add(key)
     return accepted
 
 def merge_intervals(requests,duration,before=15,after=30):

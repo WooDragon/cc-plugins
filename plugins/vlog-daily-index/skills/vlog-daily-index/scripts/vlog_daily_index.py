@@ -925,6 +925,13 @@ def resolve_supplements(m):
         if plan['extraction_complete'] and plan['package_ids'] and all(packages_by_id.get(pid,{}).get('status')=='success' for pid in plan['package_ids']): resolved.update(plan['request_ids'])
     m['supplemental_pending']=[r for r in m.get('supplemental_pending',[]) if digest(r) not in resolved]
 
+def semantic_visual_records(state, packages):
+    records = [read(state/'analysis'/f'{package["id"]}.json') for package in packages]
+    for record in records:
+        record.pop('screening', None)
+    return records
+
+
 def daily_package(args):
     from types import SimpleNamespace
     from vlog_index.shot_supplement import daily_changes
@@ -934,7 +941,7 @@ def daily_package(args):
         raise ValueError('Dynamic candidates precede daily semantics: run accept-dynamic --reviewer ROOT --reason AUTHORIZED_POLICY, then supplement and shot-work')
     if not cov['analysis_ready']: save(m); raise ValueError('Readable material still has unfinished extraction, ASR, analysis or accepted supplements')
     active=[p for p in m['packages'] if p['status']=='success']
-    results=[read(Path(m['state_dir'])/'analysis'/(p['id']+'.json')) for p in active]
+    results=semantic_visual_records(Path(m['state_dir']),active)
     source_context=[]
     for source in m['sources']:
         item={k:source.get(k) for k in ('id','relative_path','duration','status','error','role')}
@@ -1007,7 +1014,7 @@ def gps_review_package(args):
         m.setdefault('review_revision_history',[]).append(m.pop('review_revision'))
     m.update(revision=revision,gps_association=association,published_verified=False,status='awaiting_gps_review')
     m['gps']={'path':args.gps,'quality':data['quality'],'stops':data.get('stops',[]),'gaps':data.get('gaps',[]),'companion_confirmed':True,'confirmation_evidence':args.reason}
-    active=[p for p in m['packages'] if p['status']=='success']; results=[read(state/'analysis'/(p['id']+'.json')) for p in active]
+    active=[p for p in m['packages'] if p['status']=='success']; results=semantic_visual_records(state,active)
     source_context=[{'id':s['id'],'relative_path':s['relative_path'],'duration':s.get('duration'),'status':s['status'],'clock':{k:s.get('metadata',{}).get(k) for k in ('captured_at_utc','time_verified','playback_rate_verified','time_source')}} for s in m['sources']]
     result_path=state/'gps-review.result.json'
     payload={'run_id':m['run_id'],'revision':revision,'scope':'GPS-only targeted semantic revision; retain prior validated visual evidence','previous_daily':prior,'coverage':report.coverage(m),'sources':source_context,'frames':[{k:f.get(k) for k in ('id','source_id','time','pts','precision')} for f in m['frames']],'validated_records':results,'transcriptions':m['transcription'],'gps_context':m['gps'],'gps_association':association,'root_review_decisions':m.get('root_review_decisions',[]),'result_schema':analysis.DailyResult.model_json_schema(),'result_path':str(result_path),'instructions':'用户提供的Garmin为随行数据。仅定向更新受影响的时间/GPS/停留关联，复用既有视觉/ASR，不看图重审，不发ASR。停留相交不是活动事实，画面相似不证明跨来源同一事件，ASR回述不当现场事件，chunk不当精确剪辑点。未知时钟/速率不关联；不跨120秒缺口；SRT优先；坐标仅记录者/相机，非远景目标，不猜具体景物名。位置可逐字引用gps_association.frame_locations完整字典，clips须引用对应frame_id/source_id。遵守本包root_review_decisions中有证据的纠正，不继承其他运行的具体结论。输出完整DailyResult供ROOT重审，不直接发布。'}

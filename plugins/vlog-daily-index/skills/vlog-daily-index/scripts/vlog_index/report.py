@@ -37,21 +37,28 @@ def coverage(manifest):
     return {'sources':len(sources),'readable_sources':readable,'planned_frames':planned,'extracted_frames':len(frames),'analysed_frames':len(analysed),'failed_sources':failures,'missing_extraction_intervals':missing,'pending_packages':pending,'pending_audio_sources':audio_pending,'pending_supplemental':unresolved,'analysis_ready':analysis_ready,'readable_complete':readable_complete,'complete':readable_complete and not failures,**({'motion':motion_coverage['coverage']} if motion_coverage else {})}
 
 
-def published_screening(results, frames):
+def published_screening(results, frames, sources):
     """Project previously validated findings using the final frame registry."""
     if not any('screening' in result for result in results):
         return None
     frame_by_id = {frame['id']: frame for frame in frames}
+    if len(frame_by_id) != len(frames):
+        raise ValueError('Published screening cannot resolve duplicate frame evidence IDs')
+    source_by_id = {source['id']: source for source in sources}
     rows = []
     for result in results:
         findings = result.get('screening', [])
         if not findings:
             continue
         observed = set(result['analysed_frame_ids'])
+        observed_source_ids = {observation['source_id'] for observation in result['observations']}
         for finding in findings:
             frame_id = finding['frame_id']
-            frame = frame_by_id.get(frame_id)
-            if frame_id not in observed or frame is None or frame['precision'] != 'decoded_frame_pts':
+            frame = frame_by_id.get(frame_id, {})
+            source_id = frame.get('source_id')
+            source = source_by_id.get(source_id)
+            if (frame_id not in observed or observed_source_ids != {source_id} or source is None
+                or not analysis.screening_frame_matches_source(frame, source)):
                 raise ValueError('Published screening must cite a registered, observed source frame')
             rows.append({**finding, **{key: frame[key] for key in ('source_id', 'time', 'precision')}})
     return rows
@@ -85,7 +92,7 @@ def render(manifest,results,output_dir,daily=None):
     if 'motion' in cov:
         index['technical_intervals']=motion.publication(manifest)['technical_intervals']
     index['evidence_frames']=[{**{k:f.get(k) for k in ('id','source_id','planned_time','time','pts','precision')},**({'planned_times':f['planned_times']} if 'planned_times' in f else {})} for f in manifest.get('frames',[])+manifest.get('supplemental_frames',[])]
-    screening = published_screening(results, index['evidence_frames'])
+    screening = published_screening(results, index['evidence_frames'], index['sources'])
     if screening is not None:
         index['screening'] = screening
     index['visual_changes']=(daily or {}).get('visual_changes') or []

@@ -53,6 +53,9 @@ class ScreeningTests(unittest.TestCase):
         schema = self.task['result_schema']
         self.assertIn('screening', schema['properties'])
         self.assertNotIn('screening', schema['required'])
+        self.assertNotIn('title', schema['properties']['screening'])
+        roi_schema = schema['$defs']['Screening']['properties']['roi']['anyOf'][0]
+        self.assertEqual((roi_schema['minItems'], roi_schema['maxItems']), (4, 4))
         self.assertEqual(self.task['source']['display'], {
             'width': 2160, 'height': 3840, 'rotation': -90,
             'playback_fps': 30000/1001, 'playback_fps_basis': 'avg_frame_rate',
@@ -82,7 +85,7 @@ class ScreeningTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'no matching screening contract'):
             analysis.validate_result(legacy, {**result, 'screening': [self.label()]})
         self.assertEqual(analysis.validate_result(self.task, {**result, 'screening': []})['screening'], [])
-        self.assertIsNone(report.published_screening([result], self.frames))
+        self.assertIsNone(report.published_screening([result], self.frames, [self.source]))
 
     def test_rejects_invalid_roi_or_unbacked_text(self):
         bad = [
@@ -121,19 +124,38 @@ class ScreeningTests(unittest.TestCase):
             with self.subTest(task=task, label=label), self.assertRaises(ValueError):
                 analysis.validate_result(task, {**result, 'screening': [label]})
 
+    def test_requires_original_pts_and_excludes_the_source_end(self):
+        for frame_change in ({'pts': None}, {'pts': float('inf')}, {'pts': False}, {'time': self.source['duration']}):
+            task = copy.deepcopy(self.task)
+            task['frames'][1].update(frame_change)
+            result = {**self.result(task), 'screening': [self.label()]}
+            with self.subTest(frame_change=frame_change), self.assertRaisesRegex(ValueError, 'valid source PTS'):
+                analysis.validate_result(task, result)
+
     def test_same_kind_can_cite_multiple_objects_but_not_contradict_absence(self):
-        result = {**self.result(), 'screening': [self.label(), self.label(visible_text='西门')]}
-        self.assertEqual(len(analysis.validate_result(self.task, result)['screening']), 2)
+        result = {**self.result(), 'screening': [self.label(), self.label(visible_text='西门'), self.label()]}
+        self.assertEqual(analysis.validate_result(self.task, result)['screening'], result['screening'][:2])
         result['screening'].append(self.label(status='not_detected', visible_text=None))
         with self.assertRaisesRegex(ValueError, 'both absent and detected'):
             analysis.validate_result(self.task, result)
+
+    def test_report_rejects_duplicate_ids_and_changed_frame_source(self):
+        canonical = analysis.validate_result(self.task, {**self.result(), 'screening': [self.label()]})
+        other_source = {**self.source, 'id': 'other-camera'}
+        sources = [self.source, other_source]
+        conflicting = {**self.frames[1], 'source_id': other_source['id'], 'time': 12.345}
+        with self.assertRaisesRegex(ValueError, 'duplicate frame evidence IDs'):
+            report.published_screening([canonical], [*self.frames, conflicting], sources)
+        with self.assertRaisesRegex(ValueError, 'registered, observed source frame'):
+            report.published_screening([canonical], [self.frames[0], conflicting], sources)
 
     def test_import_and_report_keep_actual_playback_pts_and_unknown(self):
         state = self.root/'state'
         manifest = {
             'run_id': 'screening-fixture', 'sources': [self.source], 'frames': self.frames,
             'packages': [self.package], 'transcription': {'camera': {'status': 'no_audio'}},
-            'temporary_artifacts': [], 'config': {'asr_model': None, 'date': '2030-01-02'},
+            'temporary_artifacts': [], 'temp_dir': str(self.root/'temp'),
+            'config': {'asr_model': None, 'date': '2030-01-02', 'timezone': 'Asia/Shanghai'},
         }
         daily = final_context(manifest, state)
         raw = {**self.result(), 'screening': [
@@ -160,6 +182,16 @@ class ScreeningTests(unittest.TestCase):
         self.assertIn('可读文字：松林', markdown)
         self.assertIn('已检查但未见的单帧记录共 1 条', markdown)
         self.assertNotIn('display', current['sources'][0])
+
+        semantic = invoke('daily-package', '--state', state)
+        semantic_record, = read(semantic['path'])['validated_records']
+        self.assertEqual(semantic_record, {key: value for key, value in canonical.items() if key != 'screening'})
+        dump(state/'daily.validated.json', daily)
+        gps = state/'synthetic-gps.json'
+        dump(gps, {'quality': {}, 'stops': [], 'gaps': []})
+        gps_review = invoke('gps-review-package', '--state', state, '--gps', gps, '--reason', 'Synthetic fixture')
+        self.assertEqual(read(gps_review['path'])['validated_records'], [semantic_record])
+        self.assertEqual(read(state/'analysis'/f'{self.package["id"]}.json'), canonical)
 
 
 if __name__ == '__main__':
