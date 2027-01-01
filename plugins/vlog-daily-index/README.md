@@ -4,7 +4,7 @@
 
 ## 安装
 
-此仓库沿用现有 marketplace 布局。技能源码位于 [`skills/vlog-daily-index/`](./skills/vlog-daily-index/)，版本为 `0.9.0`。两个宿主并列支持。
+此仓库沿用现有 marketplace 布局。技能源码位于 [`skills/vlog-daily-index/`](./skills/vlog-daily-index/)，版本为 `0.10.0`。两个宿主并列支持。
 
 Codex：
 
@@ -46,6 +46,10 @@ python scripts/vlog_daily_index.py --help
 ```
 
 测试使用合成数据和 mock。未配置 FFmpeg/ffprobe 时，真实合成媒体测试会明确跳过；测试成功不能替代新主机上的工具、ASR 协议与硬件小样验证。相关方法见[发布检验](./skills/vlog-daily-index/references/release-verification.md)。
+
+## 0.10.0 全天运动区间
+
+新日可用 `init --motion-tool VP_BIN`，随现有 `continue-day` 的媒体解码测量运动，按源缓存。旧日可用 `measure-motion` 定向回填。事件索引保留技术候选、测量覆盖、缺口与末帧 PTS，便于按源时间和时长筛选并回看原片。见[全天运动区间](./skills/vlog-daily-index/references/motion.md)。
 
 ## 0.9.0 中文句级转写检索
 

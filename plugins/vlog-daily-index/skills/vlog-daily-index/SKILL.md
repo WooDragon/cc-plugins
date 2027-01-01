@@ -33,6 +33,8 @@ Python负责确定性媒体/GPS/转写/引用校验；视觉Agent记录逐帧可
 
 工作流程：
 
+用户需要全天运动区间时，新日可在 `init` 指定 `--motion-tool`，在后续媒体解码时同时测量。旧日按需用 `measure-motion` 定向测量，发布记录保留实际覆盖、缺测和源末帧时码。见[全天运动区间](references/motion.md)。
+
 用户需要中文句级检索且目标 ASR 服务支持强制对齐时，新建有声运行可用 `init --align-asr`。旧日定向补齐、时码缺口及请求恢复见[中文句级对齐](references/interfaces.md#中文句级对齐)。保留原文和父转写证据，句级查询按可验证的范围回源。
 
 常规模式在协议已验证后以 `continue-day --protocol PROTOCOL_JSON --gps GPS_JSON` 从同一state自动续跑；显式全静音模式则以 `continue-day --gps GPS_JSON` 续跑，不创建 ASR client、协议或音频请求。两者每个≤5分钟源块直接NAS读取产生图片和块WAV；已有图片只补所需块WAV；常规 ASR 的30秒片段从本地块WAV切出且始终单请求。媒体多路只用已验证设备槽位，队列/临时磁盘背压不截断覆盖，只有协调器写SQLite/manifest。`pause-media.request`停止新块/新请求，已提交工作安全完成后保存退出。新运行`block_visual_v1`以稳定完整块先产纯视觉包，视觉Agent不等ASR；语义Agent随后仍汇总全部适用音频的完整转写。旧run保留legacy包/缓存，不自动换模式。固定命令、名额与恢复边界见[并发约定](references/concurrency.md)。
