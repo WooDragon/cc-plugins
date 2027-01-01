@@ -227,7 +227,8 @@ class UtteranceQueryTests(unittest.TestCase):
             first, = query.search(db, '他飞走了', kind='transcript', limit=1)
             self.assertEqual((first['kind'], first['start_s'], first['precision']), ('utterance', 3.2, 'service_segment'))
             rows = query.search(db, '他飞走了', kind='transcript')
-            self.assertEqual([row['evidence'] for row in rows], [['p0'], ['p1']])
+            self.assertEqual([row['evidence'] for row in rows], [['p0'], ['p0'], ['p1']])
+            self.assertEqual([row['precision'] for row in rows], ['service_segment', 'chunk', 'chunk'])
         finally:
             db.close()
 

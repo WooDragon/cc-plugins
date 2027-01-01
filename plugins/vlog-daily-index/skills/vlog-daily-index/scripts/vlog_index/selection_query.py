@@ -8,6 +8,8 @@ from sys import float_info
 MOTION_KINDS = ('still', 'pan', 'tilt', 'push', 'pull', 'roll', 'handheld')
 ACCELERATIONS = ('steady', 'accelerating', 'decelerating')
 ASPECTS = ('landscape', 'portrait', 'square', 'unknown')
+SCREENING_KINDS = ('readable_text', 'foreground_person', 'edge_intrusion', 'subject_detail', 'face_detail')
+SCREENING_STATUSES = ('not_detected', 'unknown', 'observed', 'issue')
 METRICS = ('translation_px960_per_second', 'scale_px960_per_second', 'roll_deg_per_second',
            'jitter_p95_px960_per_sample', 'direction_consistency')
 SPAN_FIELDS = ('start', 'end', 'last_observed_time', 'start_pts', 'last_observed_pts',
@@ -191,6 +193,63 @@ def _validate_coverage(row, intervals, source, duration):
                  and isinstance(gap.get('reason'), str) and gap['reason'].strip(), 'Invalid unobserved motion range')
 
 
+def screening_publication(index, sources, frames):
+    """Screening findings can attest only to one registered decoded-frame point."""
+    for source, _ in sources.values():
+        if 'display' not in source:
+            continue
+        display = source['display']
+        _require(isinstance(display, dict) and all(type(display.get(key)) is int and display[key] > 0
+                 for key in ('width', 'height')), 'Invalid published display dimensions')
+        if 'rotation' in display:
+            _require(type(display['rotation']) is int and display['rotation'] % 90 == 0,
+                     'Invalid published display rotation')
+        if 'playback_fps' in display:
+            fps = display['playback_fps']
+            _require(_seconds(fps) and fps > 0, 'Invalid published playback frame rate')
+        if 'playback_fps_basis' in display:
+            _require('playback_fps' in display and display['playback_fps_basis'] in ('avg_frame_rate', 'r_frame_rate'),
+                     'Invalid published playback frame-rate basis')
+    rows = index.get('screening', [])
+    _require(isinstance(rows, list), 'Invalid published screening array')
+    frame_states = defaultdict(set)
+    for row in rows:
+        _require(isinstance(row, dict) and isinstance(row.get('source_id'), str)
+                 and row['source_id'] in sources and isinstance(row.get('frame_id'), str),
+                 'Invalid published screening source or frame ID')
+        source = sources[row['source_id']][0]
+        frame = frames.get(row['frame_id'], {})
+        time, pts, duration = row.get('time'), frame.get('pts'), source.get('duration')
+        _require(source.get('status') == 'ready' and row['source_id'] == frame.get('source_id')
+                 and row.get('precision') == frame.get('precision') == 'decoded_frame_pts'
+                 and _seconds(time) and frame.get('time') == time and _seconds(duration) and time < duration
+                 and type(pts) in (int, float) and _seconds(abs(pts)),
+                 'Published screening must match a registered frame with valid source seconds')
+        kind, status, description = row.get('kind'), row.get('status'), row.get('description')
+        _require(kind in SCREENING_KINDS and status in SCREENING_STATUSES
+                 and isinstance(description, str) and description.strip(), 'Invalid published screening observation')
+        possible = frame_states[(row['frame_id'], kind)]
+        possible.add(status)
+        _require('not_detected' not in possible or len(possible) == 1, 'Published screening contradicts the same frame')
+        _validate_screening_details(row, kind, status)
+    return rows
+
+
+def _validate_screening_details(row, kind, status):
+    roi, text = row.get('roi'), row.get('visible_text')
+    if roi is not None:
+        _require(isinstance(roi, list) and len(roi) == 4 and all(_seconds(value) for value in roi),
+                 'Invalid published screening ROI')
+        x, y, width, height = roi
+        _require(0 < width and 0 < height and x + width <= 1 and y + height <= 1,
+                 'Published screening ROI exceeds the display frame')
+    if text is not None:
+        _require(kind == 'readable_text' and isinstance(text, str) and text.strip(), 'Invalid published screening text')
+    _require(status != 'not_detected' or (roi is None and text is None), 'A screened absence cannot cite an object ROI or text')
+    if kind == 'readable_text':
+        _require(status != 'issue' and (status != 'observed' or text is not None), 'Invalid readable-text screening status')
+
+
 def _intersect(left, right):
     if left is None:
         return right
@@ -207,8 +266,9 @@ def _intersect(left, right):
 
 
 def _compare_time(left, right):
-    # Decimal CLI values and decoded PTS arithmetic may differ by a few float ULPs.
-    if left == right or (isfinite(left) and isfinite(right) and abs(left - right) <= 4 * max(ulp(left), ulp(right))):
+    # Subtracting a nonzero stream origin can also lose a few digits near zero.
+    if left == right or (isfinite(left) and isfinite(right)
+                         and abs(left - right) <= max(1e-9, 4 * max(ulp(left), ulp(right)))):
         return 0
     return -1 if left < right else 1
 
@@ -259,9 +319,30 @@ def _display_aspect(display):
     return 'square' if width == height else 'portrait' if width < height else 'landscape'
 
 
+def _screening_reasons(rows, filters, reasons):
+    for kind, expected in filters.items():
+        statuses = {row['status'] for row in rows if row['kind'] == kind}
+        if expected not in statuses and statuses and 'unknown' not in statuses:
+            return False
+        if expected == 'unknown' and expected in statuses:
+            reasons.append(f'screening_unknown:{kind}')
+        elif expected not in statuses:
+            reasons.append(f'screening_unresolved:{kind}')
+        elif expected == 'not_detected':
+            if statuses & {'observed', 'issue'}:
+                reasons.append(f'screening_conflicting_points:{kind}')
+            if 'unknown' in statuses:
+                reasons.append(f'screening_unresolved:{kind}')
+    return True
+
+
+def _point(time):
+    return {'start': time, 'end': None}
+
+
 def select_source(source, intervals, coverage, speech, *, window=None, motions=None,
                   acceleration=None, min_seconds=0, aspect=None, min_fps=None, text=None,
-                  max_jitter=None, min_direction=None):
+                  max_jitter=None, min_direction=None, screening=(), screening_filters=None):
     """A retained exact sentence/point is evidence only within its source-local candidate."""
     duration, display = source['duration'], source['display']
     if coverage is not None and coverage.get('observed_exceeds_registered_duration'):
@@ -292,37 +373,49 @@ def select_source(source, intervals, coverage, speech, *, window=None, motions=N
             source_reasons.append('playback_fps_unknown')
         elif fps < min_fps:
             return None
-    review_gaps = _review_gaps(coverage, scope)
+    screening_filters = screening_filters or {}
+    using_motion = not screening_filters or any(value is not None for value in (motions, acceleration, max_jitter, min_direction))
+    review_gaps = _review_gaps(coverage, scope) if using_motion else []
+    if using_motion:
+        candidates = [(_motion_window(motion), motion) for motion in intervals
+                      if (motions is None or motion['kind'] in motions)
+                      and (acceleration is None or motion['acceleration'] == acceleration)]
+    else:
+        speech_windows = [{'start': row['start'], 'end': row['end']} for row in speech
+                          if row['end'] > row['start'] and _intersect(row, scope) is not None]
+        if speech_windows:
+            candidates = [(bound, None) for bound in speech_windows]
+        else:
+            times = {row['time'] for row in screening if row['kind'] in screening_filters
+                     and _intersect(_point(row['time']), scope) is not None}
+            candidates = [(_point(time), None) for time in sorted(times)] or [(scope, None)]
     matches, review = [], []
-    for motion in intervals:
-        if (motions is not None and motion['kind'] not in motions) or (
-                acceleration is not None and motion['acceleration'] != acceleration):
-            continue
-        original = _motion_window(motion)
+    for original, motion in candidates:
         clipped = _intersect(original, scope)
-        if (clipped is None and original['end'] is None and scope is not None and scope['end'] is not None
+        if (clipped is None and motion is not None and original['end'] is None and scope is not None and scope['end'] is not None
                 and scope['end'] == duration and _compare_time(original['start'], duration) == 0
                 and _intersect(original, window) is not None):
             clipped = original
-        if clipped is None:
+        if clipped is None and original is not None and scope is not None:
             continue
         reasons = source_reasons.copy()
-        if motion['end'] is None:
+        if motion is not None and motion['end'] is None:
             reasons.append('motion_end_unknown')
-        elif clipped['end'] is None and min_seconds > 0:
+        elif (clipped is None or clipped['end'] is None) and min_seconds > 0:
             reasons.append('window_duration_unknown')
         elif _shorter_than(clipped, min_seconds):
             continue
-        jitter = motion['jitter_p95_px960_per_sample']
-        directional = motion['kind'] in ('pan', 'tilt')
-        direction = motion['direction_consistency'] if directional else None
-        if (max_jitter is not None and jitter is not None and jitter > max_jitter) or (
-                min_direction is not None and direction is not None and direction < min_direction):
-            continue
-        if max_jitter is not None and jitter is None:
-            reasons.append('motion_jitter_unknown')
-        if min_direction is not None and direction is None:
-            reasons.append('motion_direction_unknown' if directional else 'motion_direction_not_applicable')
+        if motion is not None:
+            jitter = motion['jitter_p95_px960_per_sample']
+            directional = motion['kind'] in ('pan', 'tilt')
+            direction = motion['direction_consistency'] if directional else None
+            if (max_jitter is not None and jitter is not None and jitter > max_jitter) or (
+                    min_direction is not None and direction is not None and direction < min_direction):
+                continue
+            if max_jitter is not None and jitter is None:
+                reasons.append('motion_jitter_unknown')
+            if min_direction is not None and direction is None:
+                reasons.append('motion_direction_unknown' if directional else 'motion_direction_not_applicable')
         timed_speech = [row for row in speech if _intersect(row, clipped) is not None] if text is not None else []
         if text is not None:
             if not timed_speech:
@@ -333,8 +426,13 @@ def select_source(source, intervals, coverage, speech, *, window=None, motions=N
                          and row.get('text_status') != 'needs_review'
                          for row in timed_speech):
                 reasons.append('speech_timing_or_text_needs_review')
-        result = {'window': original, 'search_window': clipped, 'motion': motion,
+        points = [row for row in screening if _intersect(_point(row['time']), clipped) is not None]
+        if not _screening_reasons(points, screening_filters, reasons):
+            continue
+        result = {'window': original, 'search_window': clipped, 'motion': motion, 'screening': points,
                   'utterances': timed_speech, 'review_reasons': reasons}
+        if screening_filters:
+            result['screening_scope'] = 'sampled_points'
         (review if reasons else matches).append(result)
     return {'aspect': orientation, 'motion_coverage': coverage, 'matches': matches, 'review': review,
             'review_gaps': review_gaps}
