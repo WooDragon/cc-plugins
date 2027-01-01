@@ -47,6 +47,18 @@ python scripts/query_index.py status --db LOCAL_CACHE.duckdb
 
 视频证据以`video_interval`返回实际支持的文件内观察区间，不等于已精确找到事件起止；旧精度值含义不变。事件/动态冲突按发布中的当前处置生效，原canonical动态审计保留而不同时成为有效命中。未知证据合同不得静默忽略后接收。
 
+## 按运动和转写选片
+
+以下例子在已刷新的发布索引中找至少 4 秒的匀速横移或俯仰，并要求与目标句重叠。
+
+```text
+python scripts/query_index.py select --db LOCAL_CACHE.duckdb --date 2030-01-02 --motion pan,tilt --acceleration steady --min-seconds 4 --text 河流
+```
+
+可用 `--range START:END` 按源播放秒裁取半开区间，或用 `--at SEC` 核对一个时点。最低时长按裁取后的区间计算。`--motion` 支持逗号分隔的 `still,pan,tilt,push,pull,roll,handheld`，`--acceleration` 支持 `steady`、`accelerating`、`decelerating`。匀速状态只描述运动速度变化。用 `--max-jitter` 约束局部平移残差 p95，单位为宽度归一至 960 像素时的每采样像素数。用 `--min-direction-consistency` 指定 `pan` 或 `tilt` 的 0–1 方向一致性下限。方向条件遇到其他类型或缺测时保留复核项。
+
+可按发布位置的 `--library`、`--path`、`--date`、`--status` 和来源 `--source` 限定搜索，也可用 `--aspect` 和 `--min-fps` 筛已有显示证据。每个源包含 `matches`、`review`、`review_gaps` 和原片路径。候选给出原始运动区间、裁后的查询窗口、命中转写及复核理由。无可信右开尾界时，仅返回末帧观察点。缺覆盖、旧日无运动值、粗句或有冲突的文本保留在相应的复核结果中。
+
 ## 刷新与失效
 
 `refresh`读取索引字节摘要做增量；先校验完整快照，按DIT文件或正式日发布目录在事务内替换该输入，重复刷新不追加记录。三成果复用run/revision/context/hash链，并比较读取前后的Markdown提交标记；半发布或不一致组拒绝进入新快照。不会用mtime/size代替内容校验。
@@ -66,6 +78,8 @@ python scripts/query_index.py status --db LOCAL_CACHE.duckdb
 | `segments` | 一个事件/兴趣点的独立clip | kind、title、original_path、start_s、end_s、precision、evidence、geography、stale |
 | `transcriptions` | 原始转写segment | text、original_path、start_s、end_s、precision、evidence、data、stale |
 | `utterances` | 一句附父转写证据的音频记录 | utterance_id、parent_id、source_id、text、original_path、start_s、end_s、precision、data |
+| `technical_intervals` | 一条运动技术区间或末帧观察点 | scope、source_id、kind、start_s、end_s、data |
+| `motion_coverage` | 一份源的运动有效覆盖与缺口 | scope、source_id、status、data |
 
 `dit_data/source_data/data/geography/evidence`是原结构的JSON文本，可在DuckDB中解析；CLI将命中结果的evidence/geography解码为JSON。`snapshots`记录每个输入的最后成功读取及错误。不要修改缓存表或依赖内部行号作为永久素材ID。未知缓存schema需使用新数据库重建；不自动迁移缓存。直接查询API见[DuckDB Python DB API](https://duckdb.org/docs/stable/clients/python/dbapi)。
 
