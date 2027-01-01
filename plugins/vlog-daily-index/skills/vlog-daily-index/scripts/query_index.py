@@ -17,7 +17,7 @@ from vlog_index.store import NAMING_INDEX_COLUMNS, digest, publication_bytes, pu
 
 TABLES = ('dit', 'sources', 'findings', 'clips', 'transcripts', 'transcript_utterances',
           'motion_interval_rows', 'motion_coverage_rows', 'screening_rows')
-PUBLICATION_PARSER = 'query-parser-selection-v2'
+PUBLICATION_PARSER = 'query-parser-selection-v3'
 
 
 def canonical_relative(value):
@@ -313,7 +313,8 @@ def publication_rows(root, location, previous=None, *, include_selection=False):
         from vlog_index.selection_query import screening_publication
         screening = screening_publication(index, sources, evidence)
     prior_parser = 'query-parser-utterances-v1' if 'utterances' in transcript else 'query-parser-visual-v2'
-    if 'screening' not in index and previous == digest(['query-parser-selection-v1', byte_digest]):
+    if 'screening' not in index and previous in (digest(['query-parser-selection-v1', byte_digest]),
+                                                 digest(['query-parser-selection-v2', byte_digest])):
         return checksum, None
     if 'screening' not in index and 'technical_intervals' not in index and previous in (
             digest([prior_parser, byte_digest]), digest(['query-parser-utterances-v2', byte_digest])):

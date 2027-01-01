@@ -10,6 +10,7 @@ ACCELERATIONS = ('steady', 'accelerating', 'decelerating')
 ASPECTS = ('landscape', 'portrait', 'square', 'unknown')
 SCREENING_KINDS = ('readable_text', 'foreground_person', 'edge_intrusion', 'subject_detail', 'face_detail')
 SCREENING_STATUSES = ('not_detected', 'unknown', 'observed', 'issue')
+SPEECH_TIMING_REVIEW = {'alignment_timing_conflict', 'ambiguous_overlap'}
 METRICS = ('translation_px960_per_second', 'scale_px960_per_second', 'roll_deg_per_second',
            'jitter_p95_px960_per_sample', 'direction_consistency')
 SPAN_FIELDS = ('start', 'end', 'last_observed_time', 'start_pts', 'last_observed_pts',
@@ -213,6 +214,8 @@ def screening_publication(index, sources, frames):
     rows = index.get('screening', [])
     _require(isinstance(rows, list), 'Invalid published screening array')
     frame_states = defaultdict(set)
+    origins = {}
+    validated = []
     for row in rows:
         _require(isinstance(row, dict) and isinstance(row.get('source_id'), str)
                  and row['source_id'] in sources and isinstance(row.get('frame_id'), str),
@@ -225,6 +228,12 @@ def screening_publication(index, sources, frames):
                  and _seconds(time) and frame.get('time') == time and _seconds(duration) and time < duration
                  and type(pts) in (int, float) and _seconds(abs(pts)),
                  'Published screening must match a registered frame with valid source seconds')
+        if row['source_id'] not in origins:
+            origins[row['source_id']] = _screening_origin(source)
+        origin = origins[row['source_id']]
+        if origin is not None:
+            # Frame `pts` is FFmpeg's pts_time in seconds, not the stream's integer tick.
+            _require(_compare_time(pts, time + origin) == 0, 'Published screening frame PTS disagrees with source seconds')
         kind, status, description = row.get('kind'), row.get('status'), row.get('description')
         _require(kind in SCREENING_KINDS and status in SCREENING_STATUSES
                  and isinstance(description, str) and description.strip(), 'Invalid published screening observation')
@@ -232,7 +241,26 @@ def screening_publication(index, sources, frames):
         possible.add(status)
         _require('not_detected' not in possible or len(possible) == 1, 'Published screening contradicts the same frame')
         _validate_screening_details(row, kind, status)
-    return rows
+        validated.append({**row, 'source_clock_verified': origin is not None})
+    return validated
+
+
+def _screening_origin(source):
+    origin = source.get('start_pts')
+    if origin is not None:
+        _require(type(origin) in (int, float) and _seconds(abs(origin)), 'Invalid registered screening source clock')
+        return origin
+    probe = source.get('probe')
+    streams = probe.get('streams') if isinstance(probe, dict) else None
+    if not isinstance(streams, list):
+        return None
+    video = next((stream for stream in streams if isinstance(stream, dict) and stream.get('codec_type') == 'video'), {})
+    start_time = video.get('start_time')
+    try:
+        origin = float(start_time) if type(start_time) in (int, float, str) else None
+    except (ValueError, OverflowError):
+        return None
+    return origin if origin is not None and isfinite(origin) else None
 
 
 def _validate_screening_details(row, kind, status):
@@ -321,8 +349,12 @@ def _display_aspect(display):
 
 def _screening_reasons(rows, filters, reasons):
     for kind, expected in filters.items():
-        statuses = {row['status'] for row in rows if row['kind'] == kind}
-        if expected not in statuses and statuses and 'unknown' not in statuses:
+        observations = [row for row in rows if row['kind'] == kind]
+        statuses = {row['status'] for row in observations if row.get('source_clock_verified') is True}
+        clock_unknown = any(row.get('source_clock_verified') is not True for row in observations)
+        if clock_unknown:
+            reasons.append(f'screening_frame_clock_unknown:{kind}')
+        if expected not in statuses and statuses and 'unknown' not in statuses and not clock_unknown:
             return False
         if expected == 'unknown' and expected in statuses:
             reasons.append(f'screening_unknown:{kind}')
@@ -424,6 +456,7 @@ def select_source(source, intervals, coverage, speech, *, window=None, motions=N
                 reasons.append('speech_coverage_unknown')
             elif not any(row['kind'] == 'utterance' and row['precision'] == 'service_segment'
                          and row.get('text_status') != 'needs_review'
+                         and SPEECH_TIMING_REVIEW.isdisjoint(row.get('review_reasons', ()))
                          for row in timed_speech):
                 reasons.append('speech_timing_or_text_needs_review')
         points = [row for row in screening if _intersect(_point(row['time']), clipped) is not None]

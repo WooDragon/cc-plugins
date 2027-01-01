@@ -59,6 +59,16 @@ python scripts/query_index.py select --db LOCAL_CACHE.duckdb --date 2030-01-02 -
 
 可按发布位置的 `--library`、`--path`、`--date`、`--status` 和来源 `--source` 限定搜索，也可用 `--aspect` 和 `--min-fps` 筛已有显示证据。每个源包含 `matches`、`review`、`review_gaps` 和原片路径。候选给出原始运动区间、裁后的查询窗口、命中转写及复核理由。无可信右开尾界时，仅返回末帧观察点。缺覆盖、旧日无运动值、粗句或有冲突的文本保留在相应的复核结果中。
 
+## 叠加画面筛查
+
+`--screening KIND:STATUS[,KIND:STATUS]` 可单独查采样点，也可与运动、转写和画幅联用。
+
+```text
+python scripts/query_index.py select --db LOCAL_CACHE.duckdb --motion pan --min-seconds 4 --screening face_detail:observed,edge_intrusion:not_detected
+```
+
+类型为 `readable_text`、`foreground_person`、`edge_intrusion`、`subject_detail` 和 `face_detail`。状态为 `not_detected`、`unknown`、`observed` 或 `issue`。同一状态条件按同一发布、同源和裁取后的候选窗核对，返回 `screening` 以及 `screening_scope=sampled_points`。未抽帧、证据缺失及不同帧之间的冲突留在 `review`。`not_detected` 只描述实际检查过的采样点。可用结果的 `frame_id` 与可选 `roi` 做[原像素局部复核](roi-review.md)。
+
 ## 刷新与失效
 
 `refresh`读取索引字节摘要做增量；先校验完整快照，按DIT文件或正式日发布目录在事务内替换该输入，重复刷新不追加记录。三成果复用run/revision/context/hash链，并比较读取前后的Markdown提交标记；半发布或不一致组拒绝进入新快照。不会用mtime/size代替内容校验。
@@ -80,6 +90,7 @@ python scripts/query_index.py select --db LOCAL_CACHE.duckdb --date 2030-01-02 -
 | `utterances` | 一句附父转写证据的音频记录 | utterance_id、parent_id、source_id、text、original_path、start_s、end_s、precision、data |
 | `technical_intervals` | 一条运动技术区间或末帧观察点 | scope、source_id、kind、start_s、end_s、data |
 | `motion_coverage` | 一份源的运动有效覆盖与缺口 | scope、source_id、status、data |
+| `screening` | 一帧的一条可见筛查证据 | scope、source_id、frame_id、time_s、kind、status、data |
 
 `dit_data/source_data/data/geography/evidence`是原结构的JSON文本，可在DuckDB中解析；CLI将命中结果的evidence/geography解码为JSON。`snapshots`记录每个输入的最后成功读取及错误。不要修改缓存表或依赖内部行号作为永久素材ID。未知缓存schema需使用新数据库重建；不自动迁移缓存。直接查询API见[DuckDB Python DB API](https://duckdb.org/docs/stable/clients/python/dbapi)。
 

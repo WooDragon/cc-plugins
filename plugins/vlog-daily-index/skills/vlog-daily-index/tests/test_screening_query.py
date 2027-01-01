@@ -29,6 +29,7 @@ def screening_index(day):
     index['evidence_frames'] = [dict(id=row['frame_id'], pts=row['time'] - 0.5, **{
         key: row[key] for key in ('source_id', 'time', 'precision')}) for row in rows]
     index['screening'] = rows
+    index['sources'][0]['start_pts'] = -0.5
     index['sources'][0]['display'].update(rotation=-90, playback_fps_basis='avg_frame_rate')
     replace_event(day, index)
     return index
@@ -39,7 +40,7 @@ class ScreeningSelectionTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name) / 'library'
+        self.root = Path(self.temp.name).resolve() / 'library'
         self.day = self.root / 'day'
         publish(self.day)
         update_transcript(self.day, *utterance_fixture())
@@ -125,6 +126,55 @@ class ScreeningSelectionTests(unittest.TestCase):
         observed = {'start': 2.51 - 2.5, 'end': None}
         self.assertEqual(_intersect(observed, {'start': 0.01, 'end': None}), observed)
         self.assertIsNone(_intersect(observed, {'start': 0., 'end': 0.01}))
+
+    def test_screening_time_cannot_move_without_its_registered_pts(self):
+        index = copy.deepcopy(self.index)
+        index['evidence_frames'][0]['time'] = index['screening'][0]['time'] = 5.95
+        replace_event(self.day, index)
+        result, = query.refresh(self.db, self.config)
+        self.assertTrue(result['stale'])
+        self.assertIn('frame PTS disagrees with source seconds', result['error'])
+        times = self.db.execute("SELECT time_s,stale FROM screening WHERE frame_id='f-lower'").fetchall()
+        self.assertEqual(times, [(2.5024999999999995, True)])
+
+    def test_missing_screening_clock_keeps_review_evidence_and_probe_origin_recovers_it(self):
+        index = copy.deepcopy(self.index)
+        source = index['sources'][0]
+        source.pop('start_pts')
+        replace_event(self.day, index)
+        self.assertFalse(query.refresh(self.db, self.config)[0]['stale'])
+        options = dict(source_id='s', motions={'pan'}, screening='edge_intrusion:not_detected',
+                       time_window={'start': 2.0, 'end': 5.0})
+        result, = query.select(self.db, **options)
+        self.assertEqual(result['matches'], [])
+        candidate, = result['review']
+        self.assertIn('screening_frame_clock_unknown:edge_intrusion', candidate['review_reasons'])
+        self.assertFalse(candidate['screening'][0]['source_clock_verified'])
+        source['probe'] = {'streams': [{'codec_type': 'audio', 'start_time': '0'},
+                                       {'codec_type': 'video', 'start_time': '-0.5'}]}
+        replace_event(self.day, index)
+        self.assertFalse(query.refresh(self.db, self.config)[0]['stale'])
+        result, = query.select(self.db, **options)
+        self.assertTrue(result['matches'][0]['screening'][0]['source_clock_verified'])
+
+    def test_sentence_with_known_timing_conflict_cannot_confirm_a_combined_candidate(self):
+        sources, utterances = utterance_fixture()
+        options = dict(source_id='s', motions={'pan'}, acceleration='steady', min_seconds=4,
+                       screening='edge_intrusion:not_detected,face_detail:observed', text='他飞走了',
+                       time_window={'start': 2.0, 'end': 6.0})
+        # The fixture has an unknown edge frame at the right boundary, outside [2, 6).
+        result, = query.select(self.db, **options)
+        self.assertEqual(len(result['matches']), 1)
+        for issue in ('alignment_timing_conflict', 'ambiguous_overlap'):
+            with self.subTest(issue=issue):
+                utterances['s'][0]['review_reasons'] = [issue]
+                update_transcript(self.day, sources, utterances)
+                self.assertFalse(query.refresh(self.db, self.config)[0]['stale'])
+                result, = query.select(self.db, **options)
+                self.assertEqual(result['matches'], [])
+                candidate, = result['review']
+                self.assertIn('speech_timing_or_text_needs_review', candidate['review_reasons'])
+                self.assertEqual(candidate['utterances'][0]['review_reasons'], [issue])
 
     def test_partly_aligned_repeated_text_retains_parent_in_later_motion_range(self):
         original, sentences = utterance_fixture()

@@ -54,7 +54,7 @@ def row(relative, name, status='正常', notes=''):
 @unittest.skipUnless(duckdb,'Install requirements-query.txt for real DuckDB regression')
 class QueryTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(); self.root = Path(self.temp.name)/'library'; self.root.mkdir()
+        self.temp = tempfile.TemporaryDirectory(); self.root = Path(self.temp.name).resolve()/'library'; self.root.mkdir()
         self.day = self.root/'2030'/'day'; publish(self.day)
         self.csv = self.root/'index.csv'
         dit_csv(self.csv,[row('2030/day/clip.mp4','camera.mp4'),row('unanalysed.mp4','other.mp4',notes='Snow ridge'),row('','removed.mp4','已移除')])

@@ -61,7 +61,7 @@ class MotionSelectionTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name) / 'library'
+        self.root = Path(self.temp.name).resolve() / 'library'
         self.day = self.root / 'day'
         publish(self.day)
         update_transcript(self.day, *utterance_fixture())
