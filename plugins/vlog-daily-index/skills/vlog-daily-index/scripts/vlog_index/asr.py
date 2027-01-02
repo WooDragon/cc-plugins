@@ -24,6 +24,17 @@ class AlignmentRejected(ValueError): pass
 class InvalidAlignmentResult(ValueError): pass
 
 
+def _alignment_model_rejected(response):
+    if response.status_code not in (400,422): return False
+    try: payload=response.json()
+    except ValueError: return False
+    if not isinstance(payload,dict): return False
+    errors=(payload,payload.get('error'),payload.get('detail'))
+    return any(isinstance(error,dict) and error.get('code') in
+               ('model_not_found','unsupported_model','model_unavailable','unsupported_operation')
+               for error in errors)
+
+
 def upload_signature(audio):
     with wave.open(audio,'rb') as wav:
         signature={'sample_rate':wav.getframerate(),'sample_count':wav.getnframes(),
@@ -214,7 +225,8 @@ class ASRClient:
                     if code in (400,401,403,404,405,413,422,429):
                         response.read()
                         dump(self.gate,{**record,'status':'rejected','http_status':code})
-                        if code in (400,413,422): raise AlignmentRejected(f'Aligner window rejected: HTTP {code}')
+                        if code in (400,413,422) and not _alignment_model_rejected(response):
+                            raise AlignmentRejected(f'Aligner window rejected: HTTP {code}')
                         raise AlignmentUnavailable(f'Aligner request rejected: HTTP {code}')
                     response.raise_for_status()
                     if code!=200: raise UnknownServerState('Aligner did not return HTTP 200')

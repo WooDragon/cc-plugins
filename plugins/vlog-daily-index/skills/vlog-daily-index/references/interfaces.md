@@ -60,9 +60,15 @@ vlog_daily_index.py continue-day --state LOCAL_STATE --gps GPS_JSON
 
 ## 中文句级对齐
 
-有声新运行可给现有 `init` 命令加 `--align-asr`。`continue-day` 完成转写后沿同服务的单请求队列处理已成功的中文转写。默认初始化和旧运行按原流程，不发起额外对齐请求。对齐与 ASR 发往同一服务。仅在该服务支持 [stt_proxy 强制对齐协议](https://github.com/WooDragon/stt_proxy/blob/476cad286d8e8ddc636cca63689bb38897377f70/docs/operations.md#L201-L253) 且该次音频允许发送时启用。
+新建有声运行默认使用亮点定向对齐。`render --daily` 校验日语义和地理结果后，在生成待审三成果前处理选中的中文转写。优先级为 `high` 的 `events` 或 `interest_points`，只选择其 `clips[].evidence_ids` 直接引用、同源且与该片段重叠的原转写父块。粗时码只选所引父块。已读取且源时码可核验的相机亮点，在源内前后各取最多 5 秒，用最少的原上传父窗口覆盖。缺少目标证据、原上传音频或可靠时钟时保留原转写，自动流程不重新读取原片。
+
+相机亮点支持可识别 DJI MP4 的 `hglg` 记录和已登记 Sony XML 的 `ShotMark1`、`ShotMark2`。Sony 帧号需与 MP4 的恒定播放帧率及帧数对得上。登记阶段只读取有界标记元数据，无法核实来源或映射的标记不触发对齐。
+
+`init --align-asr` 选择全量对齐，`continue-day` 完成转写后处理所有适用且成功的中文转写。`init --no-align-asr` 关闭自动对齐。已有运行保持其创建时的策略，明确全静音的运行不启用对齐。对齐与转写使用同一服务及单请求队列，能力核验以该部署是否支持 [stt_proxy 强制对齐协议](https://github.com/WooDragon/stt_proxy/blob/476cad286d8e8ddc636cca63689bb38897377f70/docs/operations.md#L201-L253) 为准。发送音频需有当前授权。
 
 请求用原上传 WAV 和对应完整原文，设置 `model=mlx-community/Qwen3-ForcedAligner-0.6B-8bit`、`language=Chinese`、`stream=false` 和 `diarize=false`。响应为完整的单行 NDJSON，`items` 附相对 WAV 零点的起止。对齐结果按音频与原文身份缓存，从 WAV 样本时钟映射到源播放秒。缺时码、回指歧义或跨块冲突按受影响的句标记复核。文本内容可另行复听核验。传输状态未知时使用与普通 ASR 相同的全局 gate 和恢复入口。
+
+`status` 显示最近批次的模式、选中窗口、实际请求、复用和降级数。`render` 报告本次执行，缺口可在降级或部分完成的状态下按原块复核。如需重试有明确范围的父块，使用下列手动入口。
 
 手动对齐或有界补齐旧运行时，在已确认的状态副本中指定批次和目标。优先用可核验的原 WAV，下列第二个命令仅用于授权重新从原片提取同段的情况。
 
