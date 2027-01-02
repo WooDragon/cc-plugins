@@ -4,7 +4,7 @@
 
 ## 安装
 
-此仓库沿用现有 marketplace 布局。技能源码位于 [`skills/vlog-daily-index/`](./skills/vlog-daily-index/)，版本为 `0.11.0`。两个宿主并列支持。
+此仓库沿用现有 marketplace 布局。技能源码位于 [`skills/vlog-daily-index/`](./skills/vlog-daily-index/)，版本为 `0.12.0`。两个宿主并列支持。
 
 Codex：
 
@@ -46,6 +46,10 @@ python scripts/vlog_daily_index.py --help
 ```
 
 测试使用合成数据和 mock。未配置 FFmpeg/ffprobe 时，真实合成媒体测试会明确跳过；测试成功不能替代新主机上的工具、ASR 协议与硬件小样验证。相关方法见[发布检验](./skills/vlog-daily-index/references/release-verification.md)。
+
+## 0.12.0 亮点附近的中文句时码
+
+新建有声日索引默认启用亮点定向对齐。`render --daily` 在日语义和地理证据校验后，复用高优先级事件和兴趣点直接引用的同源转写音频，为关键对白补齐中文句时码。已核实支持强制对齐的 ASR 服务才能提供精确时码。缺原上传音频或可靠时钟时仍可按原块定位。`init --align-asr` 可对齐所有适用转写，`init --no-align-asr` 关闭自动对齐。已有运行沿用原策略。见[句级对齐](./skills/vlog-daily-index/references/interfaces.md#中文句级对齐)。
 
 ## 0.11.0 画面筛查与局部复核
 

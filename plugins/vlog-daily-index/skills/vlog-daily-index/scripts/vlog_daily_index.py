@@ -5,7 +5,7 @@ from pathlib import Path
 deps=os.environ.get('VLOG_INDEX_DEPS')
 if deps: sys.path.insert(0,str(Path(deps)))
 from vlog_index.store import State,RunLock,dump,read,digest,cleanup_registered
-from vlog_index import media,analysis,asr,report,store,vision,vision_work,motion
+from vlog_index import alignment,media,analysis,asr,report,store,vision,vision_work,motion
 
 # codex keeps its v0.1.5 key set; its semantic and geography roles are the same model.
 HOST_MODEL_ROLES={
@@ -24,10 +24,24 @@ def extraction_options(m,frame=None):
     pipeline=frame.get('extraction_pipeline') if frame is not None else m['config'].get('extraction_pipeline')
     return {'select_before_download':True} if pipeline=='select_first_v3' else {}
 
+
+def capture_alignment_audio(manifest):
+    return alignment.mode(manifest) in ('auto','full')
+
+
+def capture_highlight_markers(manifest,source):
+    if (alignment.mode(manifest)!='auto' or source.get('status')!='ready'
+            or source.get('role')!='camera' or source.get('audio') is not True
+            or 'highlight_markers' in source):
+        return
+    from vlog_index import highlight_markers
+    source['highlight_markers']=highlight_markers.detect(source)
+
+
 def init(args):
     if not 1<=args.vision_concurrency<=6: raise ValueError('vision_concurrency upper bound must be 1..6')
     no_asr=getattr(args,'no_asr',False)
-    align_asr=getattr(args,'align_asr',False)
+    align_asr=getattr(args,'align_asr',None)
     motion_tool=getattr(args,'motion_tool',None); motion_args=getattr(args,'motion_tool_arg',[])
     if motion_args and not motion_tool: raise ValueError('--motion-tool-arg requires --motion-tool')
     inline_motion=None
@@ -56,13 +70,16 @@ def init(args):
         m['config']['inline_motion']=inline_motion
         m['motion']={}
     m['config']['asr_model']=getattr(args,'asr_model',asr.MODEL)
+    m['config']['alignment_mode']='off' if no_asr or align_asr is False else ('full' if align_asr else 'auto')
     if align_asr: m['config']['align_asr']=True
     if getattr(args,'preview_lut_map',None):
         map_file=Path(args.preview_lut_map).resolve(); mapping=read(map_file)
         if not isinstance(mapping,dict) or not all(isinstance(k,str) and isinstance(v,str) for k,v in mapping.items()): raise ValueError('Preview LUT map must contain device:token to local .cube path strings')
         m['config']['preview_luts']={k:str((map_file.parent/Path(v)).resolve()) for k,v in mapping.items()}
     for path in files:
-        s=media.probe(path,args.ffprobe,source); m['sources'].append(s); save(m)
+        s=media.probe(path,args.ffprobe,source)
+        capture_highlight_markers(m,s)
+        m['sources'].append(s); save(m)
         print(json.dumps({'probed':s['relative_path'],'status':s['status'],'duration':s.get('duration'),'role':s.get('role')},ensure_ascii=False),flush=True)
     if no_asr:
         invalid=[s['relative_path'] for s in m['sources'] if s['status']!='ready' or s.get('audio') is not False]
@@ -408,8 +425,7 @@ def continue_day(args):
     if m['config'].get('visual_package_mode')!='block_visual_v1' and len(m['config'].get('media_slots',[]))<=1:
         result=_continue_day_serial(args)
     else: result=_continue_day_parallel(args)
-    if m['config'].get('align_asr') and result['status'] not in ('paused','paused_error','paused_backpressure'):
-        from vlog_index import alignment
+    if alignment.enabled(m) and result['status'] not in ('paused','paused_error','paused_backpressure'):
         m=load(args)
         result['alignment']=alignment.run(m,source_ids=getattr(args,'source_id',None) or (),automatic=True)
         save(m)
@@ -417,7 +433,6 @@ def continue_day(args):
 
 
 def align_audio(args):
-    from vlog_index import alignment
     m=load(args)
     try:
         return alignment.run(m,source_ids=args.source_id or (),parent_ids=args.parent_id or (),
@@ -426,7 +441,7 @@ def align_audio(args):
 
 
 def cut_asr_audio(manifest,blocks,chunk,wav,key):
-    if not manifest['config'].get('align_asr'):
+    if not capture_alignment_audio(manifest):
         return media.cut_audio_blocks(blocks,chunk['start'],chunk['end'],wav)
     clock={}
     if not media.cut_audio_blocks(blocks,chunk['start'],chunk['end'],wav,audio_clock=clock): return False
@@ -436,25 +451,25 @@ def cut_asr_audio(manifest,blocks,chunk,wav,key):
 
 def ready_asr_wav(manifest,key,wav,chunk):
     if not media.valid_audio(wav,chunk['end']-chunk['start']): return False
-    if not manifest['config'].get('align_asr'): return True
+    if not capture_alignment_audio(manifest): return True
     expected=manifest.get('asr_prepared_clocks',{}).get(key,{}).get('wav_sha256')
     return expected is not None and store.file_hash(wav)==expected
 
 
 def transcribe_options(manifest,key):
-    if not manifest['config'].get('align_asr'): return {}
+    if not capture_alignment_audio(manifest): return {}
     return {'capture_upload':True,'expected_wav_sha256':manifest['asr_prepared_clocks'][key]['wav_sha256']}
 
 
 def valid_audio_block(manifest,block):
     if not media.valid_audio(block['path'],block['end']-block['start']): return False
-    if not manifest['config'].get('align_asr'): return True
+    if not capture_alignment_audio(manifest): return True
     return block.get('wav_sha256') is not None and store.file_hash(block['path'])==block['wav_sha256']
 
 
 def audio_block_record(manifest,wav,block,clock):
     record={'path':str(wav),'start':block['start'],'end':block['end']}
-    if manifest['config'].get('align_asr'):
+    if capture_alignment_audio(manifest):
         record['wav_sha256']=store.file_hash(wav)
         if clock: record['audio_clock']=clock
     return record
@@ -468,7 +483,6 @@ def asr_window(source_id,chunk,key,text):
 
 def bind_asr_upload(manifest,segment,wav,result,clock=None):
     if result.get('upload') is None: return
-    from vlog_index import alignment
     if clock is None:
         prepared=manifest.get('asr_prepared_clocks',{}).pop(segment['id'],{})
         clock=prepared.get('clock',{}) if prepared.get('wav_sha256')==result['upload']['wav_sha256'] else {}
@@ -490,7 +504,7 @@ def _continue_day_parallel(args):
     state=State(m['state_dir']); pause=Path(m['state_dir'])/'pause-media.request'; gps_data=read(args.gps) if args.gps else None
     if gps_data: m['gps']={'path':args.gps,'quality':gps_data.get('quality'),'stops':gps_data.get('stops',[]),'gaps':gps_data.get('gaps',[]),'companion_confirmed':True}
     visual=m['config'].get('visual_package_mode')=='block_visual_v1'
-    capture_clock=m['config'].get('align_asr',False)
+    capture_clock=capture_alignment_audio(m)
     contexts=[]; media_jobs=[]; audio_jobs=[]; motion_jobs=[]; active={}; stopped=False; last_import=0
     inline=None
     if m['config'].get('inline_motion'):
@@ -691,7 +705,7 @@ def _continue_day_serial(args):
         client=asr.ASRClient(m['config']['asr_service'],protocol=protocol,concurrency=1,model=m['config']['asr_model']); client.preflight()
     if m.get('status')=='paused_error': m['status']='running'; save(m)
     pause=Path(m['state_dir'])/'pause-media.request'
-    capture_clock=m['config'].get('align_asr',False)
+    capture_clock=capture_alignment_audio(m)
     def media_worker(source,job):
         block,_,need_frames,audio_output,clock=job
         clock_args={'audio_clock':clock} if capture_clock and audio_output else {}
@@ -857,7 +871,7 @@ def audio(args):
     client=asr.ASRClient(m['config']['asr_service'],protocol=protocol,model=m['config']['asr_model'])
     if args.acknowledge: client.acknowledge_terminal(args.acknowledge); return {'acknowledged':True}
     client.preflight(); state=State(m['state_dir']); processed=0
-    capture_clock=m['config'].get('align_asr',False) and not args.discover
+    capture_clock=capture_alignment_audio(m) and not args.discover
     try:
         for source in selected_sources(m,args):
             plan=asr.audio_plan(source); entry=m['transcription'].setdefault(source['id'],{'status':plan['status'],'precision':'chunk','segments':[]})
@@ -950,6 +964,8 @@ def daily_package(args):
         source_context.append(item)
     analysed={f for p in active for f in p['core_frame_ids']}
     payload={'run_id':m['run_id'],'stage':'readable_material_complete_awaiting_daily','archival_date':m['config']['date'],'timezone':m['config']['timezone'],'coverage':cov,'sources':source_context,'frames':[{k:f.get(k) for k in ('id','source_id','time','pts','precision')} for f in m['frames']+m.get('supplemental_frames',[]) if f['id'] in analysed],'validated_records':results,'visual_changes':daily_changes(m),'visual_review_coverage':{'reviewed_packages':sorted(m.get('shot_records',{})),'missing_means':'not_assessed'},'transcriptions':m['transcription'],'gps_context':m.get('gps'),'root_review_decisions':m.get('root_review_decisions',[]),'sampling_adjustments':m.get('plan_adjustments',[]),'result_schema':analysis.DailyResult.model_json_schema(),'instructions':'同时显式返回visual_changes（无变化也返回[]），visual_changes逐条原样引用所给review_id已接受的canonical事实，不改写其描述、方向、亮暗、时间或证据，叙事概括只写summary，保留visible_change与camera_motion_inference，不把运镜自动变成事件或地理finding。仅依据已校验观察/原始转写做日摘要与跨文件语义合并；保留每个source片段及证据ID，不改原话，不猜山名/景物坐标，不把ASR文字当音频事件检测。跨来源画面相似不证明同一事件；语音回述不是现场正在发生的事实，chunk区间不当精确剪辑点或词时码。遵守本包有证据的root_review_decisions，不继承其他运行结论。时间仅按usable_mapping源的UTC+文件内秒换算，其余标未核实。源损坏独立保留，不宣称全部来源均已覆盖。'}
+    if alignment.mode(m)=='auto':
+        payload['instructions']+=' 确有关键对白且原话需可检索时，按实际重要性设置相关事件或兴趣点的 priority，在对应片段的 evidence_ids 保留直接支持它的同源原转写父证据。'
     if m.get('review_revision'):
         record=m['review_revision']; payload.update(prior_daily=record['prior_daily'],revision_scope=record['revision_scope'],expected_daily=record['expected_daily'],video_observations=m.get('video_observations',[]),revision=m.get('revision',1))
         payload['instructions']+=' 本次仅应用一份合并修订：按expected_daily输出完整纠偏草稿，保留prior_daily中未涉及事实，不重跑初筛，不覆盖canonical visual_changes。'
@@ -1153,7 +1169,10 @@ def configure_source(args):
     if not args.source_id or not args.reason.strip(): raise ValueError('Configure explicit sources with an evidence reason')
     for source in sources:
         md=source['metadata']
-        if args.role: source['role']=args.role
+        if args.role:
+            source['role']=args.role
+            if args.role!='camera' and alignment.mode(m)=='auto':
+                source.pop('highlight_markers',None)
         if args.capture_time:
             value=dt.datetime.fromisoformat(args.capture_time.replace('Z','+00:00'))
             if value.tzinfo is None: raise ValueError('Capture time must include a verified UTC offset')
@@ -1161,6 +1180,7 @@ def configure_source(args):
         if args.unverified_clock: md['time_verified']=False
         if args.normal_speed: md['playback_rate_verified']=True
         if args.unknown_speed: md['playback_rate_verified']=False
+        capture_highlight_markers(m,source)
         source.setdefault('configuration_evidence',[]).append({'reason':args.reason,'at':dt.datetime.now(dt.timezone.utc).isoformat()})
     analysis.invalidate_downstream(m,'source clock/role configuration updated'); save(m)
     return {'sources':[s['id'] for s in sources],'media_reprocessed':False}
@@ -1178,7 +1198,7 @@ def asr_json_sample(args):
     wav=Path(m['temp_dir'])/'asr-verification'/source['id']/(digest(chunk)+'.wav')
     wav.parent.mkdir(parents=True,exist_ok=True)
     raw=Path(m['state_dir'])/'asr-json-sample.json'
-    capture_clock=m['config'].get('align_asr',False)
+    capture_clock=capture_alignment_audio(m)
     clock={}
     if capture_clock or not media.valid_audio(wav,chunk['end']-chunk['start']):
         media.extract_audio(m['config']['ffmpeg'],source,chunk['start'],chunk['end'],wav,
@@ -1369,15 +1389,9 @@ def final_review_package(args):
 
 def render(args):
     m=load(args)
-    if m['config'].get('align_asr'):
-        from vlog_index import alignment
-        alignment.require_finished(m)
-    if m['config'].get('asr_disabled'):
-        no_asr_mode(m)
-        m['asr_service_state']={'status':'not_applicable_no_audio'}
-    else:
-        client=asr.ASRClient(m['config']['asr_service'],model=m['config']['asr_model'])
-        m['asr_service_state']=read(client.gate) if client.gate.exists() else {'status':'not_started'}
+    alignment.require_finished(m)
+    no_asr_mode(m)
+    m['asr_service_state']=alignment.service_state(m)
     for source in m['sources']:
         if source['status']!='ready':
             m['transcription'].setdefault(source['id'],{'status':'unreadable_media','segments':[],'requests':0}); continue
@@ -1390,10 +1404,26 @@ def render(args):
     resolve_supplements(m)
     results=[read(Path(m['state_dir'])/'analysis'/(p['id']+'.json')) for p in m['packages'] if p['status']=='success']
     daily=analysis.validate_daily(read(args.daily),m,results) if args.daily else None
+    progress=None
+    if daily and alignment.mode(m)=='auto' and report.coverage(m)['readable_complete']:
+        analysis.require_geography(m,daily)
+        progress=alignment.run_automatic(m,daily)
+        m['asr_service_state']=alignment.service_state(m)
+        if progress['status'] in ('paused','unknown'):
+            m['status']='paused_error' if progress['status']=='unknown' else 'paused'
+            save(m)
+            return {'status':m['status'],'alignment':progress}
     if daily:
         dump(Path(m['state_dir'])/'daily.validated.json',daily)
         if m.get('review_revision'): m['review_revision']['status']='applied'; m['review_revision']['applied_daily_sha256']=digest(daily)
-    result=report.render(m,results,Path(m['state_dir'])/'final',daily=daily); m['status']=result['status']; m['final']=result; m['published_verified']=False; save(m); return result
+    result=report.render(m,results,Path(m['state_dir'])/'final',daily=daily)
+    if 'alignment_mode' in m['config'] or alignment.enabled(m):
+        if progress is None:
+            progress=alignment.summary(m)
+            progress['last_batch_requests']=progress['requests']
+            progress['requests']=0
+        result['alignment']=progress
+    m['status']=result['status']; m['final']=result; m['published_verified']=False; save(m); return result
 
 def publish(args):
     m=load(args)
@@ -1405,9 +1435,7 @@ def approve_final(args):
 
 def cleanup(args):
     m=load(args)
-    if m['config'].get('align_asr'):
-        from vlog_index import alignment
-        alignment.require_finished(m)
+    alignment.require_finished(m)
     removed=cleanup_registered(m['temp_dir'],m); m['cleanup']={'removed':len(removed),'complete':True}; save(m); return m['cleanup']
 
 def naming_plan(args):
@@ -1423,14 +1451,26 @@ def naming_apply(args):
     if Path(plan['state_dir']).resolve()!=Path(args.state).resolve(): raise ValueError('Naming plan belongs to another state')
     return store.naming_apply(args.plan)
 
+
+def status(args):
+    m=load(args); result=report.coverage(m)
+    if 'alignment_mode' in m.get('config',{}) or alignment.enabled(m):
+        result['alignment']=alignment.summary(m)
+    return result
+
+
 def main():
     parser=argparse.ArgumentParser(); sub=parser.add_subparsers(dest='action',required=True)
     p=sub.add_parser('init'); p.add_argument('--source',required=True); p.add_argument('--state',required=True); p.add_argument('--temp',default=str(Path(os.environ.get('TEMP','/tmp'))/'vlog-index')); p.add_argument('--run-id'); p.add_argument('--date'); p.add_argument('--ffmpeg',required=True); p.add_argument('--ffprobe',required=True); p.add_argument('--service'); p.add_argument('--no-asr',action='store_true',help='Permit no ASR endpoint only when every selected source is ffprobe-confirmed without audio'); p.add_argument('--host',choices=tuple(HOST_MODEL_ROLES),default='codex',help='Host runtime that dispatches the Agents; selects model_roles'); p.add_argument('--vision-concurrency',type=int,default=6,help='Dynamic host vision upper bound; actual free host capacity still applies')
     p.add_argument('--asr-model',default=asr.MODEL,help='Exact service model id; also part of the ASR cache key'); p.add_argument('--preview-lut-map',help='JSON mapping device:Log-token to explicitly matched local .cube files')
-    p.add_argument('--align-asr',action='store_true',help='Keep upload time evidence and batch forced alignment of Chinese ASR after transcription')
+    alignment_flags=p.add_mutually_exclusive_group()
+    alignment_flags.add_argument('--align-asr',dest='align_asr',action='store_true',default=None,
+                                 help='Align all eligible Chinese transcription windows after transcription')
+    alignment_flags.add_argument('--no-align-asr',dest='align_asr',action='store_false',
+                                 help='Disable automatic alignment (default for audible runs is verified highlights only)')
     p.add_argument('--motion-tool',help='Enable motion in the regular new-run media decode using this VP or Node executable')
     p.add_argument('--motion-tool-arg',action='append',default=[],help='Repeat for arguments before motion --scan (for Node, the VP CLI script)')
-    funcs={'init':init,'hardware':hardware,'prepare':prepare,'packages':packages,'import-results':import_results,'continue-day':continue_day,'decide-supplement':decide_supplement,'supplement':supplement,'audio':audio,'daily-package':daily_package,'gps-review-package':gps_review_package,'attach-itinerary':attach_itinerary,'geography-package':geography_package,'import-geography':import_geography,'review-frames':review_frames,'render':render,'approve-final':approve_final,'publish':publish,'cleanup':cleanup,'status':lambda a:report.coverage(load(a))}
+    funcs={'init':init,'hardware':hardware,'prepare':prepare,'packages':packages,'import-results':import_results,'continue-day':continue_day,'decide-supplement':decide_supplement,'supplement':supplement,'audio':audio,'daily-package':daily_package,'gps-review-package':gps_review_package,'attach-itinerary':attach_itinerary,'geography-package':geography_package,'import-geography':import_geography,'review-frames':review_frames,'render':render,'approve-final':approve_final,'publish':publish,'cleanup':cleanup,'status':status}
     funcs.update({'map-lookup':map_lookup,'subject-targets':subject_targets,'gps-build':gps_build,'configure-source':configure_source,'asr-json-sample':asr_json_sample,'adopt-json-sample':adopt_json_sample})
     funcs.update({'attach-review-context':attach_review_context,'final-review-package':final_review_package})
     funcs.update({'naming-plan':naming_plan,'naming-review':naming_review,'naming-apply':naming_apply})

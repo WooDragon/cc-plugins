@@ -5,6 +5,8 @@ import hashlib
 import math
 import re
 import shutil
+import stat
+from fractions import Fraction
 from pathlib import Path
 
 import httpx
@@ -14,8 +16,32 @@ from . import asr, media, store, utterances
 DERIVATION_VERSION=getattr(utterances,'DERIVATION_VERSION',1)
 
 
+class SourceUnavailable(ValueError): pass
+
+
 def enabled(manifest):
-    return manifest['config'].get('align_asr',False)
+    return mode(manifest)=='full'
+
+
+def mode(manifest):
+    config=manifest.get('config',{})
+    if config.get('asr_disabled'): return 'off'
+    return config.get('alignment_mode','full' if config.get('align_asr') else 'off')
+
+
+def service_state(manifest):
+    config=manifest['config']
+    if config.get('asr_disabled'): return {'status':'not_applicable_no_audio'}
+    gate=store.ServiceLock(None,config['asr_service']).path.with_suffix('.json')
+    return store.read(gate) if gate.exists() else {'status':'not_started'}
+
+
+def summary(manifest):
+    current_mode=mode(manifest)
+    progress=manifest.get('alignment_progress',{})
+    defaults={'mode':current_mode,'status':'disabled' if current_mode=='off' else 'awaiting_alignment',
+              'selected_windows':0,'requests':0,'reused':0,'fallbacks':0}
+    return {**defaults,**progress,'mode':current_mode}
 
 
 def record_upload(manifest,parent,wav,result,clock):
@@ -51,6 +77,10 @@ def _parents(manifest,source_filters=(),parent_filters=()):
     if set(parent_filters)-found: raise ValueError('An alignment parent selector did not match an ASR window')
 
 
+def _chinese(text):
+    return re.search(r'[\u3400-\u9fff\U00020000-\U000323af]',text) is not None
+
+
 def _slot(manifest,parent):
     config=manifest['config']
     return store.digest({'stage':'alignment-parent','parent':parent,'model':asr.ALIGNMENT_MODEL,
@@ -66,6 +96,7 @@ def _cached_result(manifest,state,parent):
     cached=state.get(_slot(manifest,parent))
     if not cached or cached['status']!='success': return {}
     payload=cached['payload']
+    if payload.get('input',{}).get('input')=='reacquired': return payload
     return payload if payload.get('upload_binding')==_upload_binding(manifest,parent) else {}
 
 
@@ -82,6 +113,80 @@ def _known_upload(manifest,parent):
     wav=(root/receipt['wav']).resolve()
     if not wav.is_relative_to(root): raise ValueError('Recorded alignment WAV escapes its run directory')
     if wav.is_file(): return wav,receipt
+
+
+def _auto_upload(manifest,source,parent):
+    upload=_known_upload(manifest,parent)
+    if upload is None: return
+    receipt=upload[1]; clock=receipt['audio_clock']
+    if not isinstance(clock,dict) or not re.fullmatch(r'[0-9a-f]{64}',str(receipt.get('wav_sha256',''))): return
+    sample_count=receipt.get('sample_count'); start=clock.get('start_sample'); offset=clock.get('source_audio_offset')
+    if (receipt.get('input')!='original_upload' or receipt.get('sample_rate')!=media.AUDIO_RATE
+            or receipt.get('channels')!=1 or receipt.get('sample_width')!=2
+            or type(sample_count) is not int or sample_count<=0 or type(start) is not int
+            or clock.get('sample_rate')!=media.AUDIO_RATE or clock.get('sample_count')!=sample_count
+            or type(offset) not in (int,float) or not math.isfinite(offset)):
+        return
+    streams=source.get('probe',{}).get('streams',[])
+    audio=next((stream for stream in streams if stream.get('codec_type')=='audio'),{})
+    video=next((stream for stream in streams if stream.get('codec_type')=='video'),{})
+    try: video_origin=float(video['start_time'])
+    except (KeyError,TypeError,ValueError): return
+    if (type(audio.get('index')) is not int or audio['index']!=clock.get('track_index')
+            or not math.isfinite(video_origin) or abs(offset+video_origin)>1/media.AUDIO_RATE):
+        return
+    start_s=start/media.AUDIO_RATE+offset
+    end_s=start_s+sample_count/media.AUDIO_RATE
+    if max(start_s,parent['start'])<min(end_s,parent['end']):
+        return upload
+
+
+def _current_source_matches(manifest,source):
+    """Check registered source identity before a new upload without opening its media."""
+    try:
+        root=Path(manifest['config']['source_root']).resolve(strict=True)
+        path=Path(source['path']).resolve(strict=True)
+        relative=path.relative_to(root)
+        status=path.stat()
+    except (KeyError,OSError,RuntimeError,ValueError):
+        return False
+    return (relative==Path(source['relative_path']) and stat.S_ISREG(status.st_mode)
+            and status.st_size==source.get('size') and status.st_mtime_ns==source.get('mtime_ns'))
+
+
+def _markers(source):
+    video=next((stream for stream in source.get('probe',{}).get('streams',[])
+                if stream.get('codec_type')=='video'),{})
+    accepted=[]
+    for row in source.get('highlight_markers',[]):
+        if not isinstance(row,dict) or row.get('source_id')!=source['id']: continue
+        if row.get('origin') not in ('dji_hglg','sony_nrt_klv'): continue
+        time=row.get('time')
+        if type(time) not in (int,float) or not math.isfinite(time): continue
+        try:
+            if int(row['video_start_pts'])!=int(video['start_pts']): continue
+            if Fraction(row['video_time_base'])!=Fraction(video['time_base']): continue
+        except (KeyError,TypeError,ValueError,ZeroDivisionError): continue
+        accepted.append(row)
+    return accepted
+
+
+def _marker_identity_matches(source,marker):
+    if marker['origin']=='dji_hglg': return True
+    for sidecar in source.get('sidecars',[]):
+        if not marker.get('sidecar_sha256') or marker['sidecar_sha256']!=sidecar['sha256']: continue
+        try: status=Path(sidecar['path']).stat()
+        except OSError: continue
+        if status.st_size==sidecar['size'] and status.st_mtime_ns==sidecar['mtime_ns']:
+            return True
+    return False
+
+
+def _current_marker_matches(source,parent):
+    from .highlight_selection import CONTEXT_SECONDS
+    return any(parent['start']<marker['time']+CONTEXT_SECONDS
+               and marker['time']-CONTEXT_SECONDS<parent['end']
+               and _marker_identity_matches(source,marker) for marker in _markers(source))
 
 
 def _reacquire(manifest,state,source,parent):
@@ -155,6 +260,18 @@ def _apply(manifest,rows):
     return True
 
 
+def _refresh_utterances(manifest,state,source_ids):
+    rows={sid:[] for sid in source_ids if sid in manifest.get('utterances',{})}
+    for source,parent in _parents(manifest):
+        if source['id'] not in source_ids: continue
+        if mode(manifest)=='auto' and (source.get('role')!='camera' or source.get('audio') is not True):
+            continue
+        cached=_cached_result(manifest,state,parent)
+        if cached.get('derivation_version')==DERIVATION_VERSION:
+            rows.setdefault(source['id'],[]).extend(cached['rows'])
+    return _apply(manifest,{sid:utterances.reconcile_utterances(draft) for sid,draft in rows.items()})
+
+
 def _finished(manifest,state):
     for _,parent in _parents(manifest):
         if _cached_result(manifest,state,parent).get('derivation_version')!=DERIVATION_VERSION: return False
@@ -171,7 +288,102 @@ def require_finished(manifest):
     finally: state.close()
 
 
-def run(manifest,*,source_ids=(),parent_ids=(),limit=None,reacquire=False,automatic=False):
+def run_automatic(manifest,daily):
+    from . import highlight_selection
+
+    markers=[marker for source in manifest['sources'] for marker in _markers(source)]
+    # Determine whether any usable highlight exists before touching receipt paths or SQLite.
+    interests=highlight_selection.plan(manifest,daily,eligible_parent_ids=(),markers=markers)
+    progress={'mode':'auto','status':'no_targets','selected_windows':0,'requests':0,'reused':0,'fallbacks':0,
+              'unlocalized_clips':interests['unlocalized_clips']}
+    if not interests['targets'] and not interests['unavailable_parent_ids']:
+        if manifest.get('utterances'):
+            state=store.State(manifest['state_dir'])
+            try: _refresh_utterances(manifest,state,set(manifest['utterances']))
+            finally: state.close()
+        manifest['alignment_progress']=progress
+        return progress
+    state=store.State(manifest['state_dir'])
+    eligible=[]; completed=[]
+    referenced=set(interests['unavailable_parent_ids'])
+    try:
+        for source,parent in _parents(manifest):
+            if source.get('role')!='camera' or source.get('audio') is not True or not _chinese(parent['text']):
+                continue
+            targets=interests['targets'].get(source['id'],[])
+            if parent['id'] not in referenced and not any(parent['start']<window['end'] and window['start']<parent['end']
+                                                           for window in targets):
+                continue
+            prior=_cached_result(manifest,state,parent)
+            if prior.get('derivation_version')==DERIVATION_VERSION:
+                completed.append(parent['id'])
+            elif (prior.get('response') and prior.get('input')) or _auto_upload(manifest,source,parent):
+                eligible.append(parent['id'])
+    finally: state.close()
+    planned=highlight_selection.plan(manifest,daily,eligible_parent_ids=eligible,completed_parent_ids=completed,markers=markers)
+    dialogue=highlight_selection.plan(manifest,daily,eligible_parent_ids=eligible,completed_parent_ids=completed)
+    tentative_marker_ids=set(planned['parent_ids'])-set(dialogue['parent_ids'])
+    if tentative_marker_ids:
+        new_marker_sources={source['id']:source for source,_ in _parents(manifest,parent_filters=tentative_marker_ids)}
+        current_marker_sources={sid for sid,source in new_marker_sources.items()
+                                if _current_source_matches(manifest,source)}
+        verified_markers=[marker for marker in markers
+                          if marker['source_id'] not in new_marker_sources
+                          or marker['source_id'] in current_marker_sources
+                          and _marker_identity_matches(new_marker_sources[marker['source_id']],marker)]
+        if len(verified_markers)!=len(markers):
+            progress['invalidated_markers']=len(markers)-len(verified_markers)
+            planned=highlight_selection.plan(manifest,daily,eligible_parent_ids=eligible,
+                                             completed_parent_ids=completed,markers=verified_markers)
+    selected=planned['parent_ids']; reused=planned['reused_parent_ids']
+    parent_ids=[*selected,*reused]
+    progress.update(selected_windows=len(parent_ids),selected_parent_ids=parent_ids,uncovered=planned['uncovered'],
+                    unavailable_windows=len(planned['unavailable_parent_ids']))
+    if parent_ids:
+        marker_only=set(selected)-set(dialogue['parent_ids'])
+        progress.update(run(manifest,parent_ids=parent_ids,automatic=True,marker_parent_ids=marker_only))
+    else:
+        progress['status']='coarse_only'
+        if manifest.get('utterances'):
+            state=store.State(manifest['state_dir'])
+            try: _refresh_utterances(manifest,state,set(manifest['utterances']))
+            finally: state.close()
+    _automatic_coverage(manifest,planned,parent_ids,progress)
+    manifest['alignment_progress']=progress
+    return progress
+
+
+def _automatic_coverage(manifest,plan,parent_ids,progress):
+    """Distinguish an attempted window from one with verifiable sentence timing."""
+    progress['new_fallbacks']=progress['fallbacks']
+    if not parent_ids: return
+    state=store.State(manifest['state_dir'])
+    coarse=[]; precise=0
+    try:
+        for source,parent in _parents(manifest,parent_filters=parent_ids):
+            cached=_cached_result(manifest,state,parent)
+            if not cached: continue
+            rows=cached['rows']
+            exact=sum(row['precision']=='service_segment' for row in rows)
+            precise+=exact
+            if not exact or exact<len(rows):
+                reason=cached.get('reason') or 'incomplete_sentence_timing'
+                coarse.append({'parent_id':parent['id'],'reason':reason,'retryable':bool(cached.get('retryable'))})
+                if not exact:
+                    for region in plan['targets'].get(source['id'],[]):
+                        start=max(parent['start'],region['start'])
+                        end=min(parent['end'],region['end'])
+                        gap={'start':start,'end':end}
+                        if start<end and gap not in progress['uncovered'].get(source['id'],[]):
+                            progress['uncovered'].setdefault(source['id'],[]).append(gap)
+    finally: state.close()
+    progress['fallbacks']=len(coarse)
+    progress['coarse_windows']=coarse
+    if progress['status']=='complete' and (coarse or progress['uncovered']):
+        progress['status']='partial' if precise else 'coarse_only'
+
+
+def run(manifest,*,source_ids=(),parent_ids=(),limit=None,reacquire=False,automatic=False,marker_parent_ids=()):
     if manifest['config'].get('asr_disabled'): raise ValueError('align-audio is unavailable for a --no-asr run')
     if limit is not None and limit<1: raise ValueError('--chunks must be positive')
     if reacquire and not (parent_ids or source_ids and limit):
@@ -180,24 +392,25 @@ def run(manifest,*,source_ids=(),parent_ids=(),limit=None,reacquire=False,automa
     pause=Path(manifest['state_dir'])/'pause-media.request'
     state=store.State(manifest['state_dir'])
     status='complete'; processed=0; reused=0; fallbacks=0; client=None; unavailable=False
+    auto_highlights=automatic and mode(manifest)=='auto'
     try:
         for source,parent in targets:
-            if pause.exists(): status='paused'; break
             slot=_slot(manifest,parent)
             prior=_cached_result(manifest,state,parent)
             if prior.get('derivation_version')==DERIVATION_VERSION and (automatic or not prior.get('retryable')):
                 reused+=1
                 continue
+            if pause.exists(): status='paused'; break
             if limit is not None and processed>=limit: status='limited'; break
             if source.get('role')!='camera':
                 result=_fallback(parent,'source_role_unverified',True)
-            elif not re.search(r'[\u3400-\u9fff\U00020000-\U000323af]',parent['text']):
+            elif not _chinese(parent['text']):
                 result=_fallback(parent,'unsupported_language')
             elif prior.get('response') and prior.get('input'):
                 receipt=prior['input']; input_key=store.digest({'slot':slot,'receipt':receipt})
                 result=_from_response(parent,receipt,prior['response'],input_key)
             else:
-                upload=_known_upload(manifest,parent)
+                upload=_auto_upload(manifest,source,parent) if auto_highlights else _known_upload(manifest,parent)
                 missing_reason='original_wav_or_source_clock_unavailable'
                 if upload is None and reacquire and not unavailable:
                     try: upload=_reacquire(manifest,state,source,parent)
@@ -217,6 +430,9 @@ def run(manifest,*,source_ids=(),parent_ids=(),limit=None,reacquire=False,automa
                         if not isinstance(response,dict): raise ValueError('Invalid saved alignment response')
                         if response.get('complete') is not True:
                             if unavailable: raise asr.AlignmentUnavailable('Aligner unavailable for this batch')
+                            if auto_highlights and (not _current_source_matches(manifest,source)
+                                    or parent['id'] in marker_parent_ids and not _current_marker_matches(source,parent)):
+                                raise SourceUnavailable()
                             if client is None:
                                 client=asr.ASRClient(manifest['config']['asr_service'],model=asr.ALIGNMENT_MODEL)
                                 try: client.preflight()
@@ -233,6 +449,8 @@ def run(manifest,*,source_ids=(),parent_ids=(),limit=None,reacquire=False,automa
                     except (asr.UnknownServerState,store.LockBusyError):
                         status='unknown'
                         break
+                    except SourceUnavailable:
+                        result=_fallback(parent,'source_identity_changed_or_unavailable',True)
                     except (ValueError,FileNotFoundError):
                         result=_fallback(parent,'alignment_response_or_upload_invalid',True)
             state.put(slot,'alignment','success',{**result,'derivation_version':DERIVATION_VERSION,
@@ -240,15 +458,11 @@ def run(manifest,*,source_ids=(),parent_ids=(),limit=None,reacquire=False,automa
             processed+=1
             fallbacks+=result['outcome']=='fallback'
         affected={source['id'] for source,_ in targets}
-        rows={}
-        for source,parent in _parents(manifest):
-            if source['id'] not in affected: continue
-            cached=_cached_result(manifest,state,parent)
-            if cached.get('derivation_version')==DERIVATION_VERSION:
-                rows.setdefault(source['id'],[]).extend(cached['rows'])
-        changed=_apply(manifest,{sid:utterances.reconcile_utterances(draft) for sid,draft in rows.items()})
+        if auto_highlights: affected.update(manifest.get('utterances',{}))
+        changed=_refresh_utterances(manifest,state,affected)
         sentences=[row for source_rows in manifest.get('utterances',{}).values() for row in source_rows]
-        result={'status':status,'processed':processed,'requests':client.alignment_requests if client else 0,'reused':reused,
+        result={'mode':mode(manifest),'selected_windows':len(targets),
+                'status':status,'processed':processed,'requests':client.alignment_requests if client else 0,'reused':reused,
                 'fallbacks':fallbacks,'precise_utterances':sum(row['precision']=='service_segment' for row in sentences),
                 'coarse_utterances':sum(row['precision']=='chunk' for row in sentences),
                 'utterances_changed':changed,'all_existing_windows_handled':_finished(manifest,state)}
